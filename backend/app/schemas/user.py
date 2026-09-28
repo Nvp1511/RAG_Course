@@ -1,0 +1,30 @@
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, EmailStr
+
+
+class RegisterRequest(BaseModel):
+	username: str
+	email: EmailStr
+	password: str
+
+
+class LoginRequest(BaseModel):
+	username_or_email: str
+	password: str
+
+
+class UserResponse(BaseModel):
+	model_config = ConfigDict(from_attributes=True)
+
+	id: int
+	username: str
+	email: EmailStr
+	created_at: datetime
+
+
+class TokenResponse(BaseModel):
+	access_token: str
+	token_type: Literal["bearer"] = "bearer"
+	user: UserResponse
