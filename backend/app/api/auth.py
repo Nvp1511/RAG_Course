@@ -2,7 +2,8 @@ import os
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from jose import jwt
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from jose import JWTError, jwt
 from passlib.context import CryptContext
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
@@ -23,6 +24,31 @@ SECRET_KEY = os.getenv("SECRET_KEY", "local-development-secret-key-change-me")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
 password_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def get_current_user(
+	credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+	db: Session = Depends(get_db),
+) -> User:
+	unauthorized = HTTPException(
+		status_code=status.HTTP_401_UNAUTHORIZED,
+		detail="Invalid or expired authentication token",
+		headers={"WWW-Authenticate": "Bearer"},
+	)
+	if credentials is None:
+		raise unauthorized
+
+	try:
+		payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
+		user_id = int(payload["sub"])
+	except (JWTError, KeyError, TypeError, ValueError):
+		raise unauthorized from None
+
+	user = db.get(User, user_id)
+	if user is None:
+		raise unauthorized
+	return user
 
 
 @router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)

@@ -1,9 +1,13 @@
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
 from sqlalchemy import DateTime, String
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
+
+if TYPE_CHECKING:
+	from app.models.course import Course
 
 
 class User(Base):
@@ -18,3 +22,4 @@ class User(Base):
 		default=lambda: datetime.now(timezone.utc),
 		nullable=False,
 	)
+	courses: Mapped[list["Course"]] = relationship(back_populates="owner")
