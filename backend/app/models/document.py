@@ -1,9 +1,13 @@
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
 from sqlalchemy import DateTime, ForeignKey, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
+
+if TYPE_CHECKING:
+    from app.models.course import Course
 
 
 class Document(Base):
@@ -15,8 +19,9 @@ class Document(Base):
     filepath: Mapped[str] = mapped_column(String(500))
     status: Mapped[str] = mapped_column(String(30), default="uploaded")
     upload_at: Mapped[datetime] = mapped_column(
-        DateTime,
-        default=datetime.utcnow,
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
     )
 
-    course = relationship("Course", back_populates="documents")
+    course: Mapped["Course"] = relationship(back_populates="documents")
+
