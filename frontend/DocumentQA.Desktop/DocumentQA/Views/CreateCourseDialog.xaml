@@ -1,0 +1,11 @@
+<Window x:Class="DocumentQA.Views.CreateCourseDialog" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Tạo môn học" Width="480" SizeToContent="Height" ResizeMode="NoResize" WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
+  <StackPanel Margin="24">
+    <TextBlock Text="Tạo môn học" Style="{StaticResource Heading}"/>
+    <TextBlock Text="Tên môn học" Margin="0,12,0,6"/>
+    <TextBox x:Name="NameInput" Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}" MaxLength="120" AutomationProperties.Name="Tên môn học"/>
+    <TextBlock Text="{Binding Validation}" Foreground="{StaticResource Muted}" FontSize="12" Margin="0,6,0,8"/>
+    <TextBlock Text="Mô tả (không bắt buộc)" Margin="0,8,0,6"/>
+    <TextBox Text="{Binding Description, UpdateSourceTrigger=PropertyChanged}" AcceptsReturn="True" TextWrapping="Wrap" Height="96" MaxLength="1000" VerticalScrollBarVisibility="Auto" AutomationProperties.Name="Mô tả môn học"/>
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,24,0,0"><Button Content="Hủy" IsCancel="True" Margin="0,0,8,0"/><Button Content="Tạo môn học" IsDefault="True" Style="{StaticResource Primary}" Command="{Binding AcceptCommand}"/></StackPanel>
+  </StackPanel>
+</Window>

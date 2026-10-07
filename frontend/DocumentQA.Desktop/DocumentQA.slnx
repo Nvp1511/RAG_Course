@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="DocumentQA/DocumentQA.csproj" />
+  <Project Path="DocumentQA.Tests/DocumentQA.Tests.csproj" />
+</Solution>
