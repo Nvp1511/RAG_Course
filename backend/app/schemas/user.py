@@ -15,12 +15,22 @@ class LoginRequest(BaseModel):
 	password: str
 
 
+class VerifyEmailRequest(BaseModel):
+	email: EmailStr
+	otp_code: str = Field(..., min_length=6, max_length=6)
+
+
+class ResendOTPRequest(BaseModel):
+	email: EmailStr
+
+
 class UserResponse(BaseModel):
 	model_config = ConfigDict(from_attributes=True)
 
 	id: int
 	username: str
 	email: EmailStr
+	is_verified: bool
 	created_at: datetime
 
 

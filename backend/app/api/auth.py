@@ -1,4 +1,6 @@
 import os
+import random
+import string
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -14,18 +16,44 @@ from app.models.user import User
 from app.schemas.user import (
 	LoginRequest,
 	RegisterRequest,
+	ResendOTPRequest,
 	TokenResponse,
 	UserResponse,
+	VerifyEmailRequest,
 )
+from app.services.email_service import send_otp_email
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 SECRET_KEY = os.getenv("SECRET_KEY", "local-development-secret-key-change-me")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
+OTP_EXPIRE_MINUTES = 10
+
 password_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 bearer_scheme = HTTPBearer(auto_error=False)
 
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _generate_otp() -> str:
+	"""Sinh mã OTP ngẫu nhiên 6 chữ số."""
+	return "".join(random.choices(string.digits, k=6))
+
+
+def _set_otp(user: User) -> str:
+	"""Gán OTP mới cho user và trả về mã đó."""
+	otp = _generate_otp()
+	user.otp_code = otp
+	user.otp_expires_at = datetime.now(timezone.utc) + timedelta(minutes=OTP_EXPIRE_MINUTES)
+	return otp
+
+
+# ---------------------------------------------------------------------------
+# Auth dependency
+# ---------------------------------------------------------------------------
 
 def get_current_user(
 	credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
@@ -51,8 +79,13 @@ def get_current_user(
 	return user
 
 
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
 @router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 def register(data: RegisterRequest, db: Session = Depends(get_db)):
+	"""Đăng ký tài khoản mới và gửi OTP xác thực qua email."""
 	existing_user = db.scalar(
 		select(User).where(
 			or_(User.username == data.username, User.email == data.email)
@@ -68,7 +101,9 @@ def register(data: RegisterRequest, db: Session = Depends(get_db)):
 		username=data.username,
 		email=data.email,
 		password_hash=password_context.hash(data.password),
+		is_verified=False,
 	)
+	otp = _set_otp(user)
 	db.add(user)
 	try:
 		db.commit()
@@ -79,11 +114,99 @@ def register(data: RegisterRequest, db: Session = Depends(get_db)):
 			detail="Username or email already registered",
 		) from None
 	db.refresh(user)
+
+	# Gửi OTP — nếu SMTP chưa cấu hình, không block đăng ký nhưng log lỗi
+	try:
+		send_otp_email(user.email, otp)
+	except RuntimeError as exc:
+		# Trả về lỗi 503 nếu mail server chưa cấu hình
+		raise HTTPException(
+			status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+			detail=str(exc),
+		) from exc
+
 	return user
+
+
+@router.post("/verify-email", response_model=UserResponse)
+def verify_email(data: VerifyEmailRequest, db: Session = Depends(get_db)):
+	"""Xác thực tài khoản bằng mã OTP được gửi qua email."""
+	user = db.scalar(select(User).where(User.email == data.email))
+	if user is None:
+		raise HTTPException(
+			status_code=status.HTTP_404_NOT_FOUND,
+			detail="Email không tồn tại trong hệ thống",
+		)
+
+	if user.is_verified:
+		raise HTTPException(
+			status_code=status.HTTP_400_BAD_REQUEST,
+			detail="Tài khoản đã được xác thực",
+		)
+
+	now = datetime.now(timezone.utc)
+	otp_expires = user.otp_expires_at
+	# Đảm bảo timezone-aware để so sánh
+	if otp_expires is not None and otp_expires.tzinfo is None:
+		otp_expires = otp_expires.replace(tzinfo=timezone.utc)
+
+	if (
+		user.otp_code is None
+		or otp_expires is None
+		or now > otp_expires
+	):
+		raise HTTPException(
+			status_code=status.HTTP_400_BAD_REQUEST,
+			detail="Mã OTP đã hết hạn. Vui lòng yêu cầu gửi lại mã.",
+		)
+
+	if user.otp_code != data.otp_code:
+		raise HTTPException(
+			status_code=status.HTTP_400_BAD_REQUEST,
+			detail="Mã OTP không hợp lệ",
+		)
+
+	user.is_verified = True
+	user.otp_code = None
+	user.otp_expires_at = None
+	db.commit()
+	db.refresh(user)
+	return user
+
+
+@router.post("/resend-otp", status_code=status.HTTP_200_OK)
+def resend_otp(data: ResendOTPRequest, db: Session = Depends(get_db)):
+	"""Gửi lại mã OTP xác thực cho email đã đăng ký."""
+	user = db.scalar(select(User).where(User.email == data.email))
+	if user is None:
+		raise HTTPException(
+			status_code=status.HTTP_404_NOT_FOUND,
+			detail="Email không tồn tại trong hệ thống",
+		)
+
+	if user.is_verified:
+		raise HTTPException(
+			status_code=status.HTTP_400_BAD_REQUEST,
+			detail="Tài khoản đã được xác thực",
+		)
+
+	otp = _set_otp(user)
+	db.commit()
+
+	try:
+		send_otp_email(user.email, otp)
+	except RuntimeError as exc:
+		raise HTTPException(
+			status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+			detail=str(exc),
+		) from exc
+
+	return {"message": "Mã OTP mới đã được gửi đến email của bạn"}
 
 
 @router.post("/login", response_model=TokenResponse)
 def login(data: LoginRequest, db: Session = Depends(get_db)):
+	"""Đăng nhập. Yêu cầu tài khoản đã xác thực email."""
 	user = db.scalar(
 		select(User).where(
 			or_(
@@ -97,6 +220,12 @@ def login(data: LoginRequest, db: Session = Depends(get_db)):
 			status_code=status.HTTP_401_UNAUTHORIZED,
 			detail="Invalid username/email or password",
 			headers={"WWW-Authenticate": "Bearer"},
+		)
+
+	if not user.is_verified:
+		raise HTTPException(
+			status_code=status.HTTP_403_FORBIDDEN,
+			detail="Tài khoản chưa được xác thực. Vui lòng kiểm tra email và nhập mã OTP.",
 		)
 
 	expires_at = datetime.now(timezone.utc) + timedelta(
