@@ -1,3 +1,4 @@
+import logging
 import os
 import random
 import string
@@ -22,6 +23,8 @@ from app.schemas.user import (
 	VerifyEmailRequest,
 )
 from app.services.email_service import send_otp_email
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -85,7 +88,7 @@ def get_current_user(
 
 @router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 def register(data: RegisterRequest, db: Session = Depends(get_db)):
-	"""Đăng ký tài khoản mới và gửi OTP xác thực qua email."""
+	"""Đăng ký tài khoản mới và gửi OTP xác thực qua email (nếu cấu hình SMTP)."""
 	existing_user = db.scalar(
 		select(User).where(
 			or_(User.username == data.username, User.email == data.email)
@@ -103,7 +106,9 @@ def register(data: RegisterRequest, db: Session = Depends(get_db)):
 		password_hash=password_context.hash(data.password),
 		is_verified=False,
 	)
+	# Generate OTP
 	otp = _set_otp(user)
+
 	db.add(user)
 	try:
 		db.commit()
@@ -115,15 +120,13 @@ def register(data: RegisterRequest, db: Session = Depends(get_db)):
 		) from None
 	db.refresh(user)
 
-	# Gửi OTP — nếu SMTP chưa cấu hình, không block đăng ký nhưng log lỗi
+	# Gửi OTP qua email nếu đã cấu hình SMTP (không chặn đăng ký nếu gửi mail lỗi)
 	try:
 		send_otp_email(user.email, otp)
-	except RuntimeError as exc:
-		# Trả về lỗi 503 nếu mail server chưa cấu hình
-		raise HTTPException(
-			status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-			detail=str(exc),
-		) from exc
+		print(f"\n[EMAIL SENT] Đã gửi email xác thực đến: {user.email}\n")
+	except Exception as exc:
+		logger.warning("Không thể gửi email xác thực đến %s: %s", user.email, exc)
+		print(f"\n[DEV OTP] Không gửi được qua Gmail ({exc}). Mã OTP của {user.email} là: {otp}\n")
 
 	return user
 

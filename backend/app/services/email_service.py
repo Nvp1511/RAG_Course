@@ -4,20 +4,26 @@ import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
+from dotenv import load_dotenv
+
 logger = logging.getLogger(__name__)
 
-SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
-SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
-SMTP_USER = os.getenv("SMTP_USER", "")
-SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
-EMAIL_FROM_NAME = os.getenv("EMAIL_FROM_NAME", "RAG Course")
-EMAIL_FROM_ADDRESS = os.getenv("EMAIL_FROM_ADDRESS", SMTP_USER)
+
+def _get_smtp_config():
+	load_dotenv(override=True)
+	host = os.getenv("SMTP_HOST", "smtp.gmail.com")
+	port = int(os.getenv("SMTP_PORT", "587"))
+	user = os.getenv("SMTP_USER", "").strip()
+	password = os.getenv("SMTP_PASSWORD", "").replace(" ", "").strip()
+	from_name = os.getenv("EMAIL_FROM_NAME", "RAG Course")
+	from_address = os.getenv("EMAIL_FROM_ADDRESS", user).strip() or user
+	return host, port, user, password, from_name, from_address
 
 
-def _build_otp_email(to_email: str, otp_code: str) -> MIMEMultipart:
+def _build_otp_email(to_email: str, otp_code: str, from_name: str, from_address: str) -> MIMEMultipart:
 	msg = MIMEMultipart("alternative")
 	msg["Subject"] = "Mã xác thực tài khoản RAG Course"
-	msg["From"] = f"{EMAIL_FROM_NAME} <{EMAIL_FROM_ADDRESS}>"
+	msg["From"] = f"{from_name} <{from_address}>"
 	msg["To"] = to_email
 
 	text_body = f"""\
@@ -33,7 +39,7 @@ Vui lòng không chia sẻ mã này với bất kỳ ai.
 Nếu bạn không thực hiện yêu cầu này, hãy bỏ qua email này.
 
 Trân trọng,
-{EMAIL_FROM_NAME}
+{from_name}
 """
 
 	html_body = f"""\
@@ -113,21 +119,30 @@ def send_otp_email(to_email: str, otp_code: str) -> None:
 	Raises:
 		RuntimeError: Nếu SMTP chưa được cấu hình hoặc gửi thất bại.
 	"""
-	if not SMTP_USER or not SMTP_PASSWORD:
+	host, port, user, password, from_name, from_address = _get_smtp_config()
+
+	if not user or not password:
 		raise RuntimeError(
 			"SMTP chưa được cấu hình. "
-			"Vui lòng đặt SMTP_USER và SMTP_PASSWORD trong biến môi trường."
+			"Vui lòng đặt SMTP_USER và SMTP_PASSWORD trong file .env."
 		)
 
-	msg = _build_otp_email(to_email, otp_code)
+	msg = _build_otp_email(to_email, otp_code, from_name, from_address)
 
 	try:
-		with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=10) as server:
+		with smtplib.SMTP(host, port, timeout=10) as server:
 			server.ehlo()
 			server.starttls()
-			server.login(SMTP_USER, SMTP_PASSWORD)
-			server.sendmail(EMAIL_FROM_ADDRESS or SMTP_USER, to_email, msg.as_string())
-		logger.info("OTP email sent to %s", to_email)
+			server.ehlo()  # Bắt buộc theo RFC 3207 sau starttls
+			server.login(user, password)
+			server.sendmail(from_address or user, to_email, msg.as_string())
+		logger.info("OTP email sent successfully to %s", to_email)
+	except (smtplib.SMTPAuthenticationError, smtplib.SMTPServerDisconnected) as exc:
+		logger.exception("SMTP authentication/connection failed for %s", user)
+		raise RuntimeError(
+			"Xác thực gửi email thất bại: Google từ chối mật khẩu (BadCredentials) hoặc ngắt kết nối. "
+			"Vui lòng tạo App Password (mật khẩu ứng dụng 16 ký tự) mới tại https://myaccount.google.com/apppasswords và cập nhật SMTP_PASSWORD trong file .env."
+		) from exc
 	except smtplib.SMTPException as exc:
 		logger.exception("Failed to send OTP email to %s: %s", to_email, exc)
 		raise RuntimeError(f"Không thể gửi email xác thực: {exc}") from exc
