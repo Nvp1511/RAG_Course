@@ -17,11 +17,26 @@ from app.schemas.document import DocumentResponse
 router = APIRouter(prefix="/courses", tags=["documents"])
 
 UPLOAD_DIR = Path("uploads")
-ALLOWED_TYPES = {
-    "application/pdf",
-    "text/plain",
-    "text/markdown",
-}
+MAX_FILE_SIZE = 40 * 1024 * 1024
+READ_CHUNK_SIZE = 1024 * 1024
+ALLOWED_EXTENSIONS = {".pdf", ".txt", ".md", ".doc", ".docx"}
+
+
+def _has_valid_file_signature(extension: str, content: bytes) -> bool:
+    if extension == ".pdf":
+        return content.startswith(b"%PDF-")
+    if extension in {".docx"}:
+        return content.startswith(b"PK")
+    if extension == ".doc":
+        return content.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    if extension in {".txt", ".md"}:
+        if b"\x00" in content:
+            return False
+        try:
+            content.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+    return True
 
 
 def get_owned_document(file_id: int, user_id: int, db: Session) -> Document:
@@ -47,21 +62,36 @@ def upload_file(
 ):
     course = get_owned_course(course_id, current_user.id, db)
 
-    if file.content_type not in ALLOWED_TYPES:
+    original_name = Path(file.filename or "uploaded_file").name
+    extension = Path(original_name).suffix.lower()
+
+    if extension not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail="Unsupported file type")
+
+    content = bytearray()
+    while chunk := file.file.read(READ_CHUNK_SIZE):
+        content.extend(chunk)
+        if len(content) > MAX_FILE_SIZE:
+            raise HTTPException(
+                status_code=413,
+                detail="File quá lớn. Dung lượng tối đa là 40 MB",
+            )
+
+    content = bytes(content)
+    if not _has_valid_file_signature(extension, content):
+        raise HTTPException(status_code=400, detail="Invalid file content")
 
     course_dir = UPLOAD_DIR / "courses" / str(course_id)
     course_dir.mkdir(parents=True, exist_ok=True)
 
-    stored_name = f"{uuid4()}_{file.filename}"
+    stored_name = f"{uuid4()}_{original_name}"
     file_path = course_dir / stored_name
 
-    content = file.file.read()
     file_path.write_bytes(content)
 
     document = Document(
         course_id=course.course_id,
-        filename=file.filename or stored_name,
+        filename=original_name,
         filepath=str(file_path),
         status="uploaded",
     )
