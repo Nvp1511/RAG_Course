@@ -8,3 +8,9 @@ bcrypt<4.1
 python-jose[cryptography]
 email-validator
 python-dotenv
+google-genai
+chromadb
+pypdf
+python-docx
+rank-bm25
+sentence-transformers

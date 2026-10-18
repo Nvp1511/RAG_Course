@@ -56,7 +56,25 @@ Mo Swagger tai `http://127.0.0.1:8000/docs`, chon `POST /api/courses` va gui:
 
 Sau khi tao course, dung `course_id` duoc tra ve de upload tai lieu qua `POST /api/courses/{course_id}/files`.
 
-Backend hien nhan file PDF, TXT va Markdown. File duoc luu trong `uploads/courses/<course_id>/`.
+Backend hien nhan file PDF, TXT, Markdown va DOCX. File duoc luu trong `uploads/courses/<course_id>/`.
+
+## Hoi - Dap thong minh (RAG Q&A)
+
+Sau khi upload tai lieu vao khoa hoc, thuc hien:
+
+1. **Index tai lieu**:
+   - `POST /api/courses/{course_id}/index`
+   - Trich xuat text, tao vector embeddings va BM25 index.
+
+2. **Dat cau hoi (Ask Question)**:
+   - `POST /api/courses/{course_id}/ask`
+   ```json
+   {
+     "question": "Nội dung chính của bài học là gì?",
+     "top_k": 4
+   }
+   ```
+   - Tra ve cau tra loi duoc tong hop tu tai lieu qua Gemini va danh sach trich dan nguon (`sources`).
 
 ## Chay server
 

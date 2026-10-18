@@ -339,3 +339,89 @@ class TestDocumentSecurity:
         )
         assert res.status_code == 400
         assert res.json()["detail"] == "Unsupported file type"
+
+
+class TestAuthMe:
+    """Kiểm tra endpoint GET /api/auth/me."""
+
+    def test_get_me_returns_profile(self, client):
+        _register_and_verify(client, "me_user", "me@example.com", "Password123")
+        token = _login(client, "me_user", "Password123")
+        res = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+        assert res.status_code == 200
+        data = res.json()
+        assert data["username"] == "me_user"
+        assert data["email"] == "me@example.com"
+        assert data["is_verified"] is True
+
+    def test_get_me_unauthorized(self, client):
+        res = client.get("/api/auth/me")
+        assert res.status_code == 401
+
+
+class TestQAFlow:
+    """Kiểm tra luồng hỏi đáp RAG."""
+
+    def test_ask_requires_auth(self, client):
+        res = client.post("/api/courses/1/ask", json={"question": "Test question?"})
+        assert res.status_code == 401
+
+    def test_ask_other_user_course_returns_404(self, client):
+        _register_and_verify(client, "qa_owner", "qa_owner@example.com", "Password123")
+        token_owner = _login(client, "qa_owner", "Password123")
+        course_res = client.post(
+            "/api/courses",
+            json={"name": "QA Course", "description": "Private QA"},
+            headers={"Authorization": f"Bearer {token_owner}"},
+        )
+        course_id = course_res.json()["course_id"]
+
+        _register_and_verify(client, "qa_guest", "qa_guest@example.com", "Password123")
+        token_guest = _login(client, "qa_guest", "Password123")
+
+        res = client.post(
+            f"/api/courses/{course_id}/ask",
+            json={"question": "Can I access this?"},
+            headers={"Authorization": f"Bearer {token_guest}"},
+        )
+        assert res.status_code == 404
+
+    def test_index_and_ask_mocked(self, client):
+        _register_and_verify(client, "qa_tester", "qa_tester@example.com", "Password123")
+        token = _login(client, "qa_tester", "Password123")
+        headers = {"Authorization": f"Bearer {token}"}
+
+        course_res = client.post(
+            "/api/courses",
+            json={"name": "FastAPI Course", "description": "Learn FastAPI"},
+            headers=headers,
+        )
+        course_id = course_res.json()["course_id"]
+
+        with patch("app.api.qa.CourseRAG") as MockRAG:
+            instance = MockRAG.return_value
+            instance.index_course.return_value = {
+                "course_id": course_id,
+                "total_documents": 1,
+                "total_chunks": 5,
+                "message": "Index tài liệu khóa học thành công.",
+            }
+            instance.ask.return_value = {
+                "question": "FastAPI là gì?",
+                "answer": "FastAPI là một web framework hiệu năng cao.",
+            }
+
+            # Test index
+            index_res = client.post(f"/api/courses/{course_id}/index", headers=headers)
+            assert index_res.status_code == 200
+            assert index_res.json()["total_chunks"] == 5
+
+            # Test ask
+            ask_res = client.post(
+                f"/api/courses/{course_id}/ask",
+                json={"question": "FastAPI là gì?", "top_k": 3},
+                headers=headers,
+            )
+            assert ask_res.status_code == 200
+            assert "FastAPI là một web framework" in ask_res.json()["answer"]
+            assert "sources" not in ask_res.json()

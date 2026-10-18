@@ -198,6 +198,7 @@ def resend_otp(data: ResendOTPRequest, db: Session = Depends(get_db)):
 
 	try:
 		send_otp_email(user.email, otp)
+		print(f"\n[EMAIL SENT] Đã gửi lại mã OTP mới đến: {user.email}\n")
 	except RuntimeError as exc:
 		raise HTTPException(
 			status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -240,3 +241,9 @@ def login(data: LoginRequest, db: Session = Depends(get_db)):
 		algorithm=ALGORITHM,
 	)
 	return TokenResponse(access_token=access_token, user=user)
+
+
+@router.get("/me", response_model=UserResponse)
+def get_me(current_user: User = Depends(get_current_user)):
+	"""Lấy thông tin tài khoản người dùng đang đăng nhập."""
+	return current_user
