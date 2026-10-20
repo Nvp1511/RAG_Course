@@ -3,6 +3,7 @@
 __pycache__/
 *.py[cod]
 *.db
+*.db.*
 *.sqlite3
 uploads/
 chroma_db/

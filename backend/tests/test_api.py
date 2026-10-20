@@ -1,0 +1,341 @@
+"""
+Test suite cho Course Management API.
+Luồng auth mới: register → verify-email (OTP) → login
+Email được mock nên không cần cấu hình SMTP thật.
+"""
+import os
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+
+from app.database import Base, get_db
+from app.main import app
+
+# ── Database test ────────────────────────────────────────────────────────────
+TEST_DB_FILE = "./test_courses.db"
+test_engine = create_engine(
+    f"sqlite:///{TEST_DB_FILE}",
+    connect_args={"check_same_thread": False},
+)
+TestingSessionLocal = sessionmaker(
+    bind=test_engine,
+    autoflush=False,
+    autocommit=False,
+)
+
+
+def override_get_db():
+    db = TestingSessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+app.dependency_overrides[get_db] = override_get_db
+
+
+# ── Fixtures ─────────────────────────────────────────────────────────────────
+
+@pytest.fixture(scope="module", autouse=True)
+def setup_database():
+    Base.metadata.create_all(bind=test_engine)
+    yield
+    Base.metadata.drop_all(bind=test_engine)
+    if os.path.exists(TEST_DB_FILE):
+        try:
+            os.remove(TEST_DB_FILE)
+        except OSError:
+            pass
+
+
+@pytest.fixture
+def client():
+    return TestClient(app)
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _get_otp_from_db(email: str) -> str:
+    """Lấy OTP trực tiếp từ DB test (bỏ qua email thật)."""
+    with TestingSessionLocal() as db:
+        row = db.execute(
+            text("SELECT otp_code FROM users WHERE email = :email"),
+            {"email": email},
+        ).fetchone()
+    assert row is not None and row[0] is not None, f"Không tìm thấy OTP cho {email}"
+    return row[0]
+
+
+def _register_and_verify(client: TestClient, username: str, email: str, password: str) -> None:
+    """Đăng ký và xác thực email (mock send_otp_email)."""
+    with patch("app.api.auth.send_otp_email"):
+        reg_res = client.post(
+            "/api/auth/register",
+            json={"username": username, "email": email, "password": password},
+        )
+    assert reg_res.status_code == 201, f"Register failed: {reg_res.text}"
+
+    otp = _get_otp_from_db(email)
+    verify_res = client.post(
+        "/api/auth/verify-email",
+        json={"email": email, "otp_code": otp},
+    )
+    assert verify_res.status_code == 200, f"Verify failed: {verify_res.text}"
+    assert verify_res.json()["is_verified"] is True
+
+
+def _login(client: TestClient, username_or_email: str, password: str) -> str:
+    """Đăng nhập và trả về access_token."""
+    res = client.post(
+        "/api/auth/login",
+        json={"username_or_email": username_or_email, "password": password},
+    )
+    assert res.status_code == 200, f"Login failed: {res.text}"
+    return res.json()["access_token"]
+
+
+# ── Tests ─────────────────────────────────────────────────────────────────────
+
+def test_health_check(client):
+    response = client.get("/")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+class TestAuthFlow:
+    """Kiểm tra luồng đăng ký → xác thực OTP → đăng nhập."""
+
+    def test_register_returns_201_and_not_verified(self, client):
+        with patch("app.api.auth.send_otp_email"):
+            res = client.post(
+                "/api/auth/register",
+                json={"username": "alice", "email": "alice@example.com", "password": "Password123"},
+            )
+        assert res.status_code == 201
+        data = res.json()
+        assert data["username"] == "alice"
+        assert data["is_verified"] is False
+
+    def test_login_before_verify_returns_403(self, client):
+        res = client.post(
+            "/api/auth/login",
+            json={"username_or_email": "alice", "password": "Password123"},
+        )
+        assert res.status_code == 403
+        assert "chưa được xác thực" in res.json()["detail"]
+
+    def test_verify_with_wrong_otp_returns_400(self, client):
+        res = client.post(
+            "/api/auth/verify-email",
+            json={"email": "alice@example.com", "otp_code": "000000"},
+        )
+        assert res.status_code == 400
+        assert "không hợp lệ" in res.json()["detail"]
+
+    def test_verify_with_correct_otp_returns_is_verified(self, client):
+        otp = _get_otp_from_db("alice@example.com")
+        res = client.post(
+            "/api/auth/verify-email",
+            json={"email": "alice@example.com", "otp_code": otp},
+        )
+        assert res.status_code == 200
+        assert res.json()["is_verified"] is True
+
+    def test_verify_again_returns_400(self, client):
+        res = client.post(
+            "/api/auth/verify-email",
+            json={"email": "alice@example.com", "otp_code": "123456"},
+        )
+        assert res.status_code == 400
+        assert "đã được xác thực" in res.json()["detail"]
+
+    def test_login_after_verify_succeeds(self, client):
+        res = client.post(
+            "/api/auth/login",
+            json={"username_or_email": "alice", "password": "Password123"},
+        )
+        assert res.status_code == 200
+        assert "access_token" in res.json()
+
+    def test_resend_otp_on_verified_account_returns_400(self, client):
+        with patch("app.api.auth.send_otp_email"):
+            res = client.post(
+                "/api/auth/resend-otp",
+                json={"email": "alice@example.com"},
+            )
+        assert res.status_code == 400
+
+    def test_resend_otp_for_unverified_account(self, client):
+        with patch("app.api.auth.send_otp_email"):
+            client.post(
+                "/api/auth/register",
+                json={"username": "bob_unverified", "email": "bob@example.com", "password": "Password123"},
+            )
+            res = client.post(
+                "/api/auth/resend-otp",
+                json={"email": "bob@example.com"},
+            )
+        assert res.status_code == 200
+        assert "gửi đến email" in res.json()["message"]
+
+    def test_resend_otp_unknown_email_returns_404(self, client):
+        res = client.post(
+            "/api/auth/resend-otp",
+            json={"email": "ghost@example.com"},
+        )
+        assert res.status_code == 404
+
+    def test_verify_unknown_email_returns_404(self, client):
+        res = client.post(
+            "/api/auth/verify-email",
+            json={"email": "nobody@example.com", "otp_code": "123456"},
+        )
+        assert res.status_code == 404
+
+
+class TestAuthValidation:
+    """Kiểm tra validation và các trường hợp lỗi."""
+
+    def test_duplicate_username_returns_400(self, client):
+        with patch("app.api.auth.send_otp_email"):
+            client.post(
+                "/api/auth/register",
+                json={"username": "dupuser", "email": "dup1@example.com", "password": "Password123"},
+            )
+            res = client.post(
+                "/api/auth/register",
+                json={"username": "dupuser", "email": "dup2@example.com", "password": "Password123"},
+            )
+        assert res.status_code == 400
+        assert "already registered" in res.json()["detail"]
+
+    def test_short_password_returns_422(self, client):
+        res = client.post(
+            "/api/auth/register",
+            json={"username": "shortpw", "email": "shortpw@example.com", "password": "123"},
+        )
+        assert res.status_code == 422
+
+    def test_invalid_otp_format_returns_422(self, client):
+        res = client.post(
+            "/api/auth/verify-email",
+            json={"email": "alice@example.com", "otp_code": "12"},
+        )
+        assert res.status_code == 422
+
+    def test_wrong_password_returns_401(self, client):
+        res = client.post(
+            "/api/auth/login",
+            json={"username_or_email": "alice", "password": "WrongPassword"},
+        )
+        assert res.status_code == 401
+
+    def test_nonexistent_user_returns_401(self, client):
+        res = client.post(
+            "/api/auth/login",
+            json={"username_or_email": "ghost_user", "password": "Password123"},
+        )
+        assert res.status_code == 401
+
+
+class TestCourseLifecycle:
+    """Kiểm tra toàn bộ vòng đời course sau khi auth thành công."""
+
+    def test_full_course_and_document_lifecycle(self, client):
+        _register_and_verify(client, "lifecycle_user", "lifecycle@example.com", "Password123")
+        token = _login(client, "lifecycle_user", "Password123")
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # Tạo course
+        course_res = client.post(
+            "/api/courses",
+            json={"name": "ML Fundamentals", "description": "Intro to ML"},
+            headers=headers,
+        )
+        assert course_res.status_code == 200
+        course_id = course_res.json()["course_id"]
+
+        # Xem danh sách
+        list_res = client.get("/api/courses", headers=headers)
+        assert list_res.status_code == 200
+        assert any(c["course_id"] == course_id for c in list_res.json())
+
+        # Upload tài liệu
+        file_content = b"# ML Introduction\nWelcome to Machine Learning."
+        upload_res = client.post(
+            f"/api/courses/{course_id}/files",
+            files={"file": ("intro.md", file_content, "text/markdown")},
+            headers=headers,
+        )
+        assert upload_res.status_code == 200
+        file_id = upload_res.json()["document_id"]
+
+        # Download
+        dl_res = client.get(f"/api/courses/files/{file_id}/download", headers=headers)
+        assert dl_res.status_code == 200
+        assert dl_res.content == file_content
+
+        # Xóa file
+        assert client.delete(f"/api/courses/files/{file_id}", headers=headers).status_code == 200
+
+        # Xóa course
+        assert client.delete(f"/api/courses/{course_id}", headers=headers).status_code == 200
+
+
+class TestDocumentSecurity:
+    """Kiểm tra bảo mật: yêu cầu xác thực và phân quyền user."""
+
+    def test_endpoints_require_authentication(self, client):
+        files = {"file": ("test.txt", b"hello", "text/plain")}
+        assert client.post("/api/courses/1/files", files=files).status_code == 401
+        assert client.get("/api/courses/1/files").status_code == 401
+        assert client.get("/api/courses/files/1/download").status_code == 401
+        assert client.delete("/api/courses/files/1").status_code == 401
+
+    def test_user_cannot_access_other_user_course(self, client):
+        _register_and_verify(client, "owner_user", "owner@example.com", "Password123")
+        token1 = _login(client, "owner_user", "Password123")
+        h1 = {"Authorization": f"Bearer {token1}"}
+
+        course_res = client.post(
+            "/api/courses",
+            json={"name": "Private Course", "description": "Only mine"},
+            headers=h1,
+        )
+        course_id = course_res.json()["course_id"]
+
+        _register_and_verify(client, "attacker_user", "attacker@example.com", "Password123")
+        token2 = _login(client, "attacker_user", "Password123")
+        h2 = {"Authorization": f"Bearer {token2}"}
+
+        # Không thấy trong danh sách
+        assert all(
+            c["course_id"] != course_id
+            for c in client.get("/api/courses", headers=h2).json()
+        )
+        # 404 khi truy cập trực tiếp
+        assert client.get(f"/api/courses/{course_id}", headers=h2).status_code == 404
+        assert client.delete(f"/api/courses/{course_id}", headers=h2).status_code == 404
+
+    def test_unsupported_file_type_returns_400(self, client):
+        _register_and_verify(client, "filetest_user", "filetest@example.com", "Password123")
+        token = _login(client, "filetest_user", "Password123")
+        headers = {"Authorization": f"Bearer {token}"}
+
+        course_id = client.post(
+            "/api/courses",
+            json={"name": "Test Course", "description": ""},
+            headers=headers,
+        ).json()["course_id"]
+
+        res = client.post(
+            f"/api/courses/{course_id}/files",
+            files={"file": ("image.png", b"\x89PNG", "image/png")},
+            headers=headers,
+        )
+        assert res.status_code == 400
+        assert res.json()["detail"] == "Unsupported file type"

@@ -1,0 +1,87 @@
+# Backend
+
+Backend FastAPI cho ung dung quan ly khoa hoc va tai lieu.
+
+## Yeu cau
+
+- Python 3.10 tro len
+- PowerShell tren Windows (hoac terminal tuong duong)
+
+## Cai dat
+
+Mo terminal tai thu muc goc cua project:
+
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+Neu PowerShell chan viec kich hoat moi truong ao, chay lenh sau mot lan trong PowerShell hien tai:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+```
+
+## Cau hinh
+
+Tao file `.env` trong thu muc `backend`:
+
+```env
+DATABASE_URL=sqlite:///./courses.db
+UPLOAD_DIR=uploads
+```
+
+Hien tai backend dang dung gia tri mac dinh tu code cho hai bien nay. File `.env` duoc giu lai cho cau hinh ve sau va khong duoc commit.
+
+Hien tai backend dang dung schema co ban cho `courses` va `documents` de test luong khoa hoc va tai lieu. Phan `users` va dang nhap se bo sung sau.
+
+Schema hien tai:
+
+- `course`: `course_id`, `name`, `description`, `created_at`, `updated_at`
+- `documents`: `document_id`, `course_id`, `filename`, `filepath`, `status`, `upload_at`
+
+## Tao course
+
+Mo Swagger tai `http://127.0.0.1:8000/docs`, chon `POST /api/courses` va gui:
+
+```json
+{
+  "name": "Python co ban",
+  "description": "Khoa hoc thu"
+}
+```
+
+Sau khi tao course, dung `course_id` duoc tra ve de upload tai lieu qua `POST /api/courses/{course_id}/files`.
+
+Backend hien nhan file PDF, TXT va Markdown. File duoc luu trong `uploads/courses/<course_id>/`.
+
+## Chay server
+
+Tu thu muc `backend`, sau khi kich hoat moi truong ao:
+
+```powershell
+uvicorn app.main:app --reload
+```
+
+Server mac dinh chay tai `http://127.0.0.1:8000`.
+
+- Health check: `http://127.0.0.1:8000/`
+- Swagger UI: `http://127.0.0.1:8000/docs`
+- ReDoc: `http://127.0.0.1:8000/redoc`
+
+## Chay test
+
+Tu thu muc `backend`:
+
+```powershell
+pytest
+```
+
+Neu chua cai `pytest`, cai them bang lenh:
+
+```powershell
+pip install pytest
+```
