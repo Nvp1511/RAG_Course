@@ -425,3 +425,97 @@ class TestQAFlow:
             assert ask_res.status_code == 200
             assert "FastAPI là một web framework" in ask_res.json()["answer"]
             assert "sources" not in ask_res.json()
+
+
+class TestChatHistory:
+    """Kiểm tra lưu và phân quyền lịch sử chat."""
+
+    def test_chat_lifecycle_persists_messages(self, client):
+        _register_and_verify(client, "chat_user", "chat@example.com", "Password123")
+        token = _login(client, "chat_user", "Password123")
+        headers = {"Authorization": f"Bearer {token}"}
+
+        course_res = client.post(
+            "/api/courses",
+            json={"name": "Chat Course", "description": "Chat history"},
+            headers=headers,
+        )
+        course_id = course_res.json()["course_id"]
+
+        create_res = client.post(
+            f"/api/courses/{course_id}/chats",
+            json={"title": "Ôn tập FastAPI"},
+            headers=headers,
+        )
+        assert create_res.status_code == 201
+        chat_id = create_res.json()["id"]
+        assert create_res.json()["title"] == "Ôn tập FastAPI"
+
+        with patch("app.api.chat.CourseRAG") as MockRAG:
+            MockRAG.return_value.ask.return_value = {
+                "question": "FastAPI là gì?",
+                "answer": "FastAPI là một web framework cho Python.",
+            }
+            message_res = client.post(
+                f"/api/courses/{course_id}/chats/{chat_id}/messages",
+                json={"question": "FastAPI là gì?"},
+                headers=headers,
+            )
+
+        assert message_res.status_code == 200
+        data = message_res.json()
+        assert data["user_message"]["role"] == "user"
+        assert data["assistant_message"]["role"] == "assistant"
+        assert "web framework" in data["assistant_message"]["content"]
+
+        history_res = client.get(
+            f"/api/courses/{course_id}/chats/{chat_id}/messages",
+            headers=headers,
+        )
+        assert history_res.status_code == 200
+        assert [message["role"] for message in history_res.json()] == [
+            "user",
+            "assistant",
+        ]
+
+        chats_res = client.get(
+            f"/api/courses/{course_id}/chats",
+            headers=headers,
+        )
+        assert chats_res.status_code == 200
+        assert any(chat["id"] == chat_id for chat in chats_res.json())
+
+        delete_res = client.delete(
+            f"/api/courses/{course_id}/chats/{chat_id}",
+            headers=headers,
+        )
+        assert delete_res.status_code == 200
+        assert client.get(
+            f"/api/courses/{course_id}/chats/{chat_id}/messages",
+            headers=headers,
+        ).status_code == 404
+
+    def test_user_cannot_access_another_users_chat(self, client):
+        _register_and_verify(client, "chat_owner", "chat_owner@example.com", "Password123")
+        owner_token = _login(client, "chat_owner", "Password123")
+        owner_headers = {"Authorization": f"Bearer {owner_token}"}
+        course_id = client.post(
+            "/api/courses",
+            json={"name": "Private Chat Course", "description": ""},
+            headers=owner_headers,
+        ).json()["course_id"]
+        chat_id = client.post(
+            f"/api/courses/{course_id}/chats",
+            json={},
+            headers=owner_headers,
+        ).json()["id"]
+
+        _register_and_verify(client, "chat_attacker", "chat_attacker@example.com", "Password123")
+        attacker_token = _login(client, "chat_attacker", "Password123")
+        attacker_headers = {"Authorization": f"Bearer {attacker_token}"}
+
+        response = client.get(
+            f"/api/courses/{course_id}/chats/{chat_id}/messages",
+            headers=attacker_headers,
+        )
+        assert response.status_code == 404

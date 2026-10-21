@@ -42,6 +42,8 @@ Schema hien tai:
 
 - `course`: `course_id`, `name`, `description`, `created_at`, `updated_at`
 - `documents`: `document_id`, `course_id`, `filename`, `filepath`, `status`, `upload_at`
+- `chat_sessions`: các phiên chat theo user và course
+- `chat_messages`: từng câu hỏi và câu trả lời trong phiên chat
 
 ## Tao course
 
@@ -74,7 +76,51 @@ Sau khi upload tai lieu vao khoa hoc, thuc hien:
      "top_k": 4
    }
    ```
+
    - Tra ve cau tra loi duoc tong hop tu tai lieu qua Gemini va danh sach trich dan nguon (`sources`).
+
+## Lich su chat
+
+Sau khi dang nhap, tao mot phien chat cho khoa hoc:
+
+```http
+POST /api/courses/{course_id}/chats
+```
+
+Gui cau hoi trong phien chat:
+
+```http
+POST /api/courses/{course_id}/chats/{chat_id}/messages
+```
+
+Body:
+
+```json
+{
+  "question": "Overfitting la gi?",
+  "top_k": 4
+}
+```
+
+Lay danh sach phien chat:
+
+```http
+GET /api/courses/{course_id}/chats
+```
+
+Lay lai cac tin nhan:
+
+```http
+GET /api/courses/{course_id}/chats/{chat_id}/messages
+```
+
+Xoa mot phien chat va cac tin nhan ben trong:
+
+```http
+DELETE /api/courses/{course_id}/chats/{chat_id}
+```
+
+Tat ca endpoint chat deu yeu cau Bearer token va chi cho phep user truy cap lich su cua chinh minh.
 
 ## Chay server
 
