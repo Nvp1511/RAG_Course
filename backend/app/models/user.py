@@ -20,6 +20,10 @@ class User(Base):
 	is_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 	otp_code: Mapped[str | None] = mapped_column(String(6), nullable=True)
 	otp_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+	password_reset_code: Mapped[str | None] = mapped_column(String(6), nullable=True)
+	password_reset_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+	password_reset_attempts: Mapped[int] = mapped_column(default=0, nullable=False)
+	token_version: Mapped[int] = mapped_column(default=0, nullable=False)
 	created_at: Mapped[datetime] = mapped_column(
 		DateTime(timezone=True),
 		default=lambda: datetime.now(timezone.utc),

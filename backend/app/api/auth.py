@@ -21,8 +21,10 @@ from app.schemas.user import (
 	TokenResponse,
 	UserResponse,
 	VerifyEmailRequest,
+	ForgotPasswordRequest,
+	ResetPasswordRequest,
 )
-from app.services.email_service import send_otp_email
+from app.services.email_service import send_otp_email, send_password_reset_email
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +56,20 @@ def _set_otp(user: User) -> str:
 	return otp
 
 
+def _set_password_reset_otp(user: User) -> str:
+	otp = _generate_otp()
+	user.password_reset_code = otp
+	user.password_reset_expires_at = datetime.now(timezone.utc) + timedelta(minutes=OTP_EXPIRE_MINUTES)
+	user.password_reset_attempts = 0
+	return otp
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+	if value is not None and value.tzinfo is None:
+		return value.replace(tzinfo=timezone.utc)
+	return value
+
+
 # ---------------------------------------------------------------------------
 # Auth dependency
 # ---------------------------------------------------------------------------
@@ -77,7 +93,7 @@ def get_current_user(
 		raise unauthorized from None
 
 	user = db.get(User, user_id)
-	if user is None:
+	if user is None or payload.get("token_version", 0) != user.token_version:
 		raise unauthorized
 	return user
 
@@ -236,11 +252,63 @@ def login(data: LoginRequest, db: Session = Depends(get_db)):
 		minutes=ACCESS_TOKEN_EXPIRE_MINUTES
 	)
 	access_token = jwt.encode(
-		{"sub": str(user.id), "exp": expires_at},
+		{
+			"sub": str(user.id),
+			"exp": expires_at,
+			"token_version": user.token_version,
+		},
 		SECRET_KEY,
 		algorithm=ALGORITHM,
 	)
 	return TokenResponse(access_token=access_token, user=user)
+
+
+@router.post("/forgot-password")
+def forgot_password(data: ForgotPasswordRequest, db: Session = Depends(get_db)):
+	"""Gửi OTP khôi phục mật khẩu mà không làm lộ email có tồn tại hay không."""
+	user = db.scalar(select(User).where(User.email == data.email))
+	if user is not None:
+		otp = _set_password_reset_otp(user)
+		db.commit()
+		try:
+			send_password_reset_email(user.email, otp)
+		except Exception as exc:
+			logger.warning("Không thể gửi email khôi phục đến %s: %s", user.email, exc)
+			print(f"\n[DEV PASSWORD RESET OTP] Mã OTP của {user.email} là: {otp}\n")
+
+	return {"message": "Nếu email tồn tại, mã khôi phục đã được gửi."}
+
+
+@router.post("/reset-password")
+def reset_password(data: ResetPasswordRequest, db: Session = Depends(get_db)):
+	"""Đặt mật khẩu mới bằng OTP khôi phục còn hiệu lực."""
+	user = db.scalar(select(User).where(User.email == data.email))
+	if user is None or user.password_reset_code is None:
+		raise HTTPException(status_code=400, detail="Mã khôi phục không hợp lệ")
+
+	if user.password_reset_attempts >= 5:
+		raise HTTPException(status_code=429, detail="Bạn đã nhập sai mã quá nhiều lần")
+
+	expires_at = _as_utc(user.password_reset_expires_at)
+	if expires_at is None or datetime.now(timezone.utc) > expires_at:
+		user.password_reset_code = None
+		user.password_reset_expires_at = None
+		user.password_reset_attempts = 0
+		db.commit()
+		raise HTTPException(status_code=400, detail="Mã khôi phục đã hết hạn")
+
+	if user.password_reset_code != data.otp_code:
+		user.password_reset_attempts += 1
+		db.commit()
+		raise HTTPException(status_code=400, detail="Mã khôi phục không hợp lệ")
+
+	user.password_hash = password_context.hash(data.new_password)
+	user.password_reset_code = None
+	user.password_reset_expires_at = None
+	user.password_reset_attempts = 0
+	user.token_version += 1
+	db.commit()
+	return {"message": "Đặt lại mật khẩu thành công."}
 
 
 @router.get("/me", response_model=UserResponse)

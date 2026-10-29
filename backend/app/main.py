@@ -10,11 +10,12 @@ from app.api.courses import router as courses_router
 from app.api.documents import router as documents_router
 from app.api.chat import router as chat_router
 from app.api.qa import router as qa_router
-from app.database import Base, engine
+from app.database import Base, engine, ensure_sqlite_user_columns
 from app.models import Course, Document
 from app.models.user import User
 
 Base.metadata.create_all(bind=engine)
+ensure_sqlite_user_columns()
 
 app = FastAPI(
     title="RAG Course API",

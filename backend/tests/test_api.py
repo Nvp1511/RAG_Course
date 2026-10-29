@@ -242,6 +242,108 @@ class TestAuthValidation:
         assert res.status_code == 401
 
 
+class TestPasswordReset:
+    """Kiểm tra luồng quên và đặt lại mật khẩu."""
+
+    def test_forgot_password_does_not_reveal_unknown_email(self, client):
+        res = client.post(
+            "/api/auth/forgot-password",
+            json={"email": "unknown-reset@example.com"},
+        )
+        assert res.status_code == 200
+        assert "Nếu email tồn tại" in res.json()["message"]
+
+    def test_reset_password_changes_password_and_invalidates_old_token(self, client):
+        _register_and_verify(
+            client,
+            "reset_user",
+            "reset@example.com",
+            "OldPassword123",
+        )
+        old_token = _login(client, "reset_user", "OldPassword123")
+
+        with patch("app.api.auth.send_password_reset_email"):
+            forgot_res = client.post(
+                "/api/auth/forgot-password",
+                json={"email": "reset@example.com"},
+            )
+        assert forgot_res.status_code == 200
+
+        with TestingSessionLocal() as db:
+            row = db.execute(
+                text("SELECT password_reset_code FROM users WHERE email = :email"),
+                {"email": "reset@example.com"},
+            ).fetchone()
+        assert row is not None and row[0] is not None
+
+        reset_res = client.post(
+            "/api/auth/reset-password",
+            json={
+                "email": "reset@example.com",
+                "otp_code": row[0],
+                "new_password": "NewPassword123",
+            },
+        )
+        assert reset_res.status_code == 200
+
+        old_login = client.post(
+            "/api/auth/login",
+            json={
+                "username_or_email": "reset_user",
+                "password": "OldPassword123",
+            },
+        )
+        assert old_login.status_code == 401
+        new_login = client.post(
+            "/api/auth/login",
+            json={
+                "username_or_email": "reset_user",
+                "password": "NewPassword123",
+            },
+        )
+        assert new_login.status_code == 200
+
+        old_me = client.get(
+            "/api/auth/me",
+            headers={"Authorization": f"Bearer {old_token}"},
+        )
+        assert old_me.status_code == 401
+
+        reused_res = client.post(
+            "/api/auth/reset-password",
+            json={
+                "email": "reset@example.com",
+                "otp_code": row[0],
+                "new_password": "AnotherPassword123",
+            },
+        )
+        assert reused_res.status_code == 400
+
+    def test_reset_password_rejects_wrong_code(self, client):
+        _register_and_verify(
+            client,
+            "reset_wrong_code",
+            "reset-wrong@example.com",
+            "Password123",
+        )
+        with patch("app.api.auth.send_password_reset_email"):
+            client.post(
+                "/api/auth/forgot-password",
+                json={"email": "reset-wrong@example.com"},
+            )
+
+        res = client.post(
+            "/api/auth/reset-password",
+            json={
+                "email": "reset-wrong@example.com",
+                "otp_code": "000000",
+                "new_password": "NewPassword123",
+            },
+        )
+        assert res.status_code == 400
+        assert "không hợp lệ" in res.json()["detail"]
+
+
 class TestCourseLifecycle:
     """Kiểm tra toàn bộ vòng đời course sau khi auth thành công."""
 
