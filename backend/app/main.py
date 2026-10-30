@@ -40,5 +40,6 @@ app.include_router(chat_router, prefix="/api")
 
 
 @app.get("/")
+@app.get("/api/health")
 def health_check():
     return {"status": "ok"}

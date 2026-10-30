@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight, FileText, LoaderCircle, X, Quote } from 'luc
 import type { getDocument, PDFDocumentProxy } from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { Citation, SourceDocument } from '../../lib/demo-domain';
+import { api } from '../../lib/api';
 
 export function DocumentViewer({ source, citation, file, onClose }: { source: SourceDocument | undefined; citation: Citation; file?: File; onClose: () => void }) {
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -15,9 +16,13 @@ export function DocumentViewer({ source, citation, file, onClose }: { source: So
     let stopped = false; let task: ReturnType<typeof getDocument> | undefined;
     async function load() {
       if (!source) throw new Error('Nguồn này đã bị xóa. Đoạn trích lịch sử vẫn được giữ để bạn tham khảo.');
-      if (!source.fixture && !file) throw new Error('Tệp cục bộ không còn trong phiên. Vui lòng thêm lại tài liệu.');
+      if (!source.fixture && !file && !source.documentId) throw new Error('Tệp cục bộ không còn trong phiên. Vui lòng thêm lại tài liệu.');
       if (source.name.toLowerCase().endsWith('.docx')) throw new Error('Bản demo chưa có trình đọc DOCX. Cần backend chuyển sang PDF để xem và trích dẫn theo trang.');
-      const bytes = source.fixture ? await fetch(new URL(`fixtures/${source.fixture}.pdf`, document.baseURI)).then(r => { if (!r.ok) throw new Error('Không tải được tài liệu mẫu.'); return r.arrayBuffer(); }) : await file!.arrayBuffer();
+      const bytes = source.fixture
+        ? await fetch(new URL(`fixtures/${source.fixture}.pdf`, document.baseURI)).then(r => { if (!r.ok) throw new Error('Không tải được tài liệu mẫu.'); return r.arrayBuffer(); })
+        : source.documentId
+        ? await api.downloadFileBlob(source.documentId).then(b => b.arrayBuffer())
+        : await file!.arrayBuffer();
       if (stopped) return;
       const { getDocument, GlobalWorkerOptions } = await import('pdfjs-dist');
       if (stopped) return;
