@@ -1,0 +1,23 @@
+:root {
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  color: #273b34;
+  background: #f7f7f2;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  --ink: #273b34;
+  --muted: #68756e;
+  --primary: #264f3c;
+  --primary-hover: #193d2b;
+  --surface: #fff;
+  --border: #e1e5dc;
+  --subtle: #f4f5ef;
+  --danger: #a43838;
+  --radius: 12px;
+}
+.theme-sage { --course-bg: #e7ede1; --course-ink: #3e5b43; background-color: var(--course-bg); color: var(--course-ink); }
+.theme-peach { --course-bg: #f5e7db; --course-ink: #89523d; background-color: var(--course-bg); color: var(--course-ink); }
+.theme-lavender { --course-bg: #ece9f3; --course-ink: #62557b; background-color: var(--course-bg); color: var(--course-ink); }
+.theme-sand { --course-bg: #f1eddb; --course-ink: #78632d; background-color: var(--course-bg); color: var(--course-ink); }
+.theme-blue { --course-bg: #e3edf1; --course-ink: #3c6675; background-color: var(--course-bg); color: var(--course-ink); }
+.theme-rose { --course-bg: #f2e4e4; --course-ink: #825454; background-color: var(--course-bg); color: var(--course-ink); }
