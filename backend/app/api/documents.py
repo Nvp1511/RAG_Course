@@ -14,6 +14,9 @@ from app.models.document import Document
 from app.models.user import User
 from app.schemas.document import DocumentResponse
 
+from app.rag.rag import CourseRAG, CHROMA_DIR, BM25_DIR
+from app.rag.vectorstores.chroma import ChromaVectorStore
+
 router = APIRouter(prefix="/courses", tags=["documents"])
 
 UPLOAD_DIR = Path("uploads")
@@ -135,11 +138,24 @@ def delete_file(
     current_user: User = Depends(get_current_user),
 ):
     document = get_owned_document(file_id, current_user.id, db)
-
+    course_id = document.course_id
     path = Path(document.filepath)
     if path.exists():
         path.unlink()
-
     db.delete(document)
     db.commit()
-    return {"message": "File deleted"}
+    course_dir = UPLOAD_DIR / "courses" / str(course_id)
+    remaining_files = list(course_dir.glob("*")) if course_dir.exists() else []
+    if remaining_files:
+        rag = CourseRAG()
+        rag.index_course(course_id=course_id)
+    else:
+        try:
+            store = ChromaVectorStore(db_dir=str(CHROMA_DIR), collection_name=f"course_{course_id}")
+            store.client.delete_collection(f"course_{course_id}")
+        except Exception:
+            pass
+        bm25_file = BM25_DIR / f"course_{course_id}.pkl"
+        if bm25_file.exists():
+            bm25_file.unlink()
+    return {"message": "File deleted and search index updated"}
