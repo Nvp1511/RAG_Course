@@ -63,7 +63,7 @@ def index_course_documents(
 
     rag = CourseRAG()
     try:
-        result = rag.index_course(course_id=course_id)
+        result = rag.index_course(course_id=course_id, db=db)
 
         # Cập nhật trạng thái các file trong DB nếu có tài liệu được index
         if result["total_chunks"] > 0:

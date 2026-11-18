@@ -1,8 +1,9 @@
+from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -16,6 +17,12 @@ from app.schemas.document import DocumentResponse
 
 from app.rag.rag import CourseRAG, CHROMA_DIR, BM25_DIR
 from app.rag.vectorstores.chroma import ChromaVectorStore
+from app.storage import (
+    delete_from_r2,
+    download_from_r2,
+    is_r2_configured,
+    upload_to_r2,
+)
 
 router = APIRouter(prefix="/courses", tags=["documents"])
 
@@ -84,18 +91,26 @@ def upload_file(
     if not _has_valid_file_signature(extension, content):
         raise HTTPException(status_code=400, detail="Invalid file content")
 
-    course_dir = UPLOAD_DIR / "courses" / str(course_id)
-    course_dir.mkdir(parents=True, exist_ok=True)
-
     stored_name = f"{uuid4()}_{original_name}"
-    file_path = course_dir / stored_name
-
-    file_path.write_bytes(content)
+    if is_r2_configured():
+        object_key = f"courses/{course_id}/{stored_name}"
+        upload_to_r2(
+            object_key,
+            content,
+            file.content_type or "application/octet-stream",
+        )
+        filepath = object_key
+    else:
+        course_dir = UPLOAD_DIR / "courses" / str(course_id)
+        course_dir.mkdir(parents=True, exist_ok=True)
+        file_path = course_dir / stored_name
+        file_path.write_bytes(content)
+        filepath = str(file_path)
 
     document = Document(
         course_id=course.course_id,
         filename=original_name,
-        filepath=str(file_path),
+        filepath=filepath,
         status="uploaded",
     )
 
@@ -124,6 +139,23 @@ def download_file(
 ):
     document = get_owned_document(file_id, current_user.id, db)
 
+    if is_r2_configured() and document.filepath.startswith("courses/"):
+        try:
+            content = download_from_r2(document.filepath)
+        except Exception as err:
+            raise HTTPException(
+                status_code=404,
+                detail="File not found in R2",
+            ) from err
+
+        return StreamingResponse(
+            BytesIO(content),
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{document.filename}"'
+            },
+        )
+
     path = Path(document.filepath)
     if not path.exists():
         raise HTTPException(status_code=404, detail="File not found on disk")
@@ -139,16 +171,20 @@ def delete_file(
 ):
     document = get_owned_document(file_id, current_user.id, db)
     course_id = document.course_id
-    path = Path(document.filepath)
-    if path.exists():
-        path.unlink()
+    if is_r2_configured() and document.filepath.startswith("courses/"):
+        delete_from_r2(document.filepath)
+    else:
+        path = Path(document.filepath)
+        if path.exists():
+            path.unlink()
     db.delete(document)
     db.commit()
-    course_dir = UPLOAD_DIR / "courses" / str(course_id)
-    remaining_files = list(course_dir.glob("*")) if course_dir.exists() else []
+    remaining_files = db.scalars(
+        select(Document).where(Document.course_id == course_id)
+    ).all()
     if remaining_files:
         rag = CourseRAG()
-        rag.index_course(course_id=course_id)
+        rag.index_course(course_id=course_id, db=db)
     else:
         try:
             store = ChromaVectorStore(db_dir=str(CHROMA_DIR), collection_name=f"course_{course_id}")

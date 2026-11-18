@@ -1,6 +1,10 @@
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 import os
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app.rag.embedders import BaseEmbedder, GeminiEmbedder
 from app.rag.generators import GeminiGenerator
@@ -10,6 +14,8 @@ from app.rag.retrievers import HybridRetriever, VectorRetriever
 from app.rag.retrievers.bm25store import BM25Store
 from app.rag.splitter import Splitter
 from app.rag.vectorstores import ChromaVectorStore
+from app.models.document import Document
+from app.storage import download_from_r2, is_r2_configured
 
 # Kiểm tra nếu có LocalEmbedder
 try:
@@ -54,14 +60,40 @@ class CourseRAG:
             self._embedder = get_default_embedder()
         return self._embedder
 
-    def index_course(self, course_id: int) -> dict[str, Any]:
-        """
-        Đọc tất cả tài liệu trong thư mục uploads/courses/<course_id>,
-        chia nhỏ chunk và index vào ChromaDB và BM25Store.
-        """
+    def _load_course_documents(
+        self,
+        course_id: int,
+        db: Session | None = None,
+    ) -> list[dict[str, str]]:
+        if is_r2_configured() and db is not None:
+            documents = db.scalars(
+                select(Document).where(Document.course_id == course_id)
+            ).all()
+
+            with TemporaryDirectory(prefix=f"rag-course-{course_id}-") as temp_dir:
+                temp_path = Path(temp_dir)
+                for document in documents:
+                    if not document.filepath.startswith("courses/"):
+                        continue
+                    stored_name = Path(document.filepath).name
+                    file_path = temp_path / stored_name
+                    file_path.write_bytes(download_from_r2(document.filepath))
+
+                return Loader(temp_path).load_documents()
+
         course_dir = UPLOAD_DIR / "courses" / str(course_id)
-        loader = Loader(course_dir)
-        docs = loader.load_documents()
+        return Loader(course_dir).load_documents()
+
+    def index_course(
+        self,
+        course_id: int,
+        db: Session | None = None,
+    ) -> dict[str, Any]:
+        """
+        Đọc tài liệu từ R2 hoặc thư mục local, chia nhỏ chunk
+        và index vào ChromaDB và BM25Store.
+        """
+        docs = self._load_course_documents(course_id=course_id, db=db)
 
         if not docs:
             return {

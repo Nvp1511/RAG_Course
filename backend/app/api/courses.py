@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -5,8 +7,12 @@ from sqlalchemy.orm import Session
 from app.api.auth import get_current_user
 from app.database import get_db
 from app.models.course import Course
+from app.models.document import Document
 from app.models.user import User
 from app.schemas.course import CourseCreate, CourseResponse, CourseUpdate
+from app.rag.rag import CHROMA_DIR, BM25_DIR
+from app.rag.vectorstores.chroma import ChromaVectorStore
+from app.storage import delete_from_r2, is_r2_configured
 
 router = APIRouter(prefix="/courses", tags=["courses"])
 
@@ -78,6 +84,30 @@ def delete_course(
 ):
     course = get_owned_course(course_id, current_user.id, db)
 
+    documents = db.scalars(
+        select(Document).where(Document.course_id == course_id)
+    ).all()
+    for document in documents:
+        if is_r2_configured() and document.filepath.startswith("courses/"):
+            delete_from_r2(document.filepath)
+        else:
+            path = Path(document.filepath)
+            if path.exists():
+                path.unlink()
+
     db.delete(course)
     db.commit()
+
+    try:
+        store = ChromaVectorStore(
+            db_dir=str(CHROMA_DIR),
+            collection_name=f"course_{course_id}",
+        )
+        store.client.delete_collection(f"course_{course_id}")
+    except Exception:
+        pass
+    bm25_file = BM25_DIR / f"course_{course_id}.pkl"
+    if bm25_file.exists():
+        bm25_file.unlink()
+
     return {"message": "Course deleted"}
