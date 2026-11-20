@@ -22,16 +22,24 @@ app.whenReady().then(() => {
     width: 1380, height: 900, minWidth: 800, minHeight: 600,
     title: 'RAG Course', backgroundColor: '#f7f7f2',
     icon: path.join(__dirname, 'icon.ico'),
-    show: process.env.RAG_COURSE_HIDDEN !== '1',
+    show: true,
     autoHideMenuBar: true,
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, spellcheck: false },
   });
   const address = process.env.RAG_COURSE_DEV === '1' ? 'http://127.0.0.1:5173' : 'app://local/index.html';
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  const allowNavigation = event => {
-    const url = new URL(event.url);
-    const allowed = process.env.RAG_COURSE_DEV === '1' ? url.origin === 'http://127.0.0.1:5173' : url.protocol === 'app:' && url.host === 'local' && url.pathname === '/index.html';
-    if (!allowed) event.preventDefault();
+  const allowNavigation = (event, navUrl) => {
+    const target = navUrl || event?.url;
+    if (!target) return;
+    try {
+      const url = new URL(target);
+      const allowed = process.env.RAG_COURSE_DEV === '1'
+        ? url.origin === 'http://127.0.0.1:5173'
+        : (url.protocol === 'app:' && url.host === 'local');
+      if (!allowed) event.preventDefault();
+    } catch {
+      event.preventDefault();
+    }
   };
   window.webContents.on('will-navigate', allowNavigation);
   window.webContents.on('will-frame-navigate', allowNavigation);

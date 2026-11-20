@@ -1,9 +1,9 @@
-export interface DemoUser { name: string; email: string }
-export interface Course { id: string; name: string; description: string; color: string; icon: string; updatedAt: string }
-export interface SourceDocument { id: string; courseId: string; name: string; size: number; status: 'processing' | 'ready' | 'failed'; fixture?: string; excerpt?: string; local?: boolean; readyAt?: number }
+export interface DemoUser { name: string; email: string; id?: number; isApi?: boolean }
+export interface Course { id: string; name: string; description: string; color: string; icon: string; updatedAt: string; courseId?: number }
+export interface SourceDocument { id: string; courseId: string; name: string; size: number; status: 'processing' | 'ready' | 'failed'; fixture?: string; excerpt?: string; local?: boolean; readyAt?: number; documentId?: number }
 export interface Citation { documentId: string; filename: string; page: number; excerpt: string }
 export interface Message { id: string; role: 'user' | 'assistant'; content: string; citations: Citation[]; failed?: boolean }
-export interface Conversation { id: string; courseId: string; title: string; messages: Message[]; updatedAt: string }
+export interface Conversation { id: string; courseId: string; title: string; messages: Message[]; updatedAt: string; sessionId?: number }
 export interface DemoState { courses: Course[]; documents: SourceDocument[]; conversations: Conversation[] }
 
 export const courseColors = ['sage', 'peach', 'lavender', 'sand', 'blue', 'rose'];

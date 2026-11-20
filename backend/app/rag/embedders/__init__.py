@@ -1,4 +1,8 @@
 from .base import BaseEmbedder
-from .local import LocalEmbedder
+from .gemini import GeminiEmbedder
 
-__all__ = ["BaseEmbedder", "LocalEmbedder", "VoyageEmbedder"]
+try:
+    from .local import LocalEmbedder
+    __all__ = ["BaseEmbedder", "GeminiEmbedder", "LocalEmbedder"]
+except ImportError:
+    __all__ = ["BaseEmbedder", "GeminiEmbedder"]

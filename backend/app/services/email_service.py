@@ -113,6 +113,29 @@ Trân trọng,
 	return msg
 
 
+def _build_password_reset_email(to_email: str, otp_code: str, from_name: str, from_address: str) -> MIMEMultipart:
+  msg = MIMEMultipart("alternative")
+  msg["Subject"] = "Mã khôi phục mật khẩu RAG Course"
+  msg["From"] = f"{from_name} <{from_address}>"
+  msg["To"] = to_email
+
+  text_body = f"""\
+Xin chào,
+
+Mã OTP để khôi phục mật khẩu của bạn là:
+
+  {otp_code}
+
+Mã có hiệu lực trong 10 phút và chỉ được sử dụng một lần.
+Nếu bạn không yêu cầu khôi phục mật khẩu, hãy bỏ qua email này.
+
+Trân trọng,
+{from_name}
+"""
+  msg.attach(MIMEText(text_body, "plain", "utf-8"))
+  return msg
+
+
 def send_otp_email(to_email: str, otp_code: str) -> None:
 	"""Gửi email chứa mã OTP xác thực qua SMTP.
 
@@ -146,3 +169,26 @@ def send_otp_email(to_email: str, otp_code: str) -> None:
 	except smtplib.SMTPException as exc:
 		logger.exception("Failed to send OTP email to %s: %s", to_email, exc)
 		raise RuntimeError(f"Không thể gửi email xác thực: {exc}") from exc
+
+
+def send_password_reset_email(to_email: str, otp_code: str) -> None:
+  """Gửi email OTP để khôi phục mật khẩu."""
+  host, port, user, password, from_name, from_address = _get_smtp_config()
+
+  if not user or not password:
+    raise RuntimeError(
+      "SMTP chưa được cấu hình. Vui lòng đặt SMTP_USER và SMTP_PASSWORD trong file .env."
+    )
+
+  msg = _build_password_reset_email(to_email, otp_code, from_name, from_address)
+  try:
+    with smtplib.SMTP(host, port, timeout=10) as server:
+      server.ehlo()
+      server.starttls()
+      server.ehlo()
+      server.login(user, password)
+      server.sendmail(from_address or user, to_email, msg.as_string())
+    logger.info("Password reset email sent successfully to %s", to_email)
+  except smtplib.SMTPException as exc:
+    logger.exception("Failed to send password reset email to %s: %s", to_email, exc)
+    raise RuntimeError(f"Không thể gửi email khôi phục mật khẩu: {exc}") from exc

@@ -29,6 +29,8 @@ class Loader:
         return "\n".join(lines)
     
     def load_documents(self):
+        if not self.doc_dir.exists():
+            return []
         documents = []
         for file_path in self.doc_dir.iterdir():
             suffix = file_path.suffix.lower()

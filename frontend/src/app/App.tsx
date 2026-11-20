@@ -7,12 +7,68 @@ import { LoginPage } from '../features/auth/LoginPage';
 import { CoursesPage, type CourseListView } from '../features/courses/CoursesPage';
 import { useMenuDismiss } from '../components/use-menu-dismiss';
 import { CourseWorkspacePage, type WorkspaceMemory } from '../features/courses/CourseWorkspacePage';
-import { createSeedState, readDemoState, type DemoUser, type DemoState } from '../lib/demo-domain';
+import { createSeedState, readDemoState, courseColors, type DemoUser, type DemoState, type Course } from '../lib/demo-domain';
+import { api } from '../lib/api';
 
 export function App() {
   const [user, setUser] = useState<DemoUser | null>(null);
-  if (!user) return <LoginPage onLogin={profile => { location.hash = '/courses'; setUser(profile); }} />;
-  return <DemoApplication key={user.email} user={user} onLogout={() => { location.hash = '/login'; setUser(null); }} />;
+  const [checkingAuth, setCheckingAuth] = useState(true);
+
+  // Check saved session on startup
+  useEffect(() => {
+    const token = api.getToken();
+    if (!token) {
+      setCheckingAuth(false);
+      return;
+    }
+
+    api.getMe()
+      .then(me => {
+        setUser({
+          name: me.username,
+          email: me.email,
+          id: me.id,
+          isApi: true,
+        });
+      })
+      .catch(() => {
+        api.clearSession();
+      })
+      .finally(() => {
+        setCheckingAuth(false);
+      });
+  }, []);
+
+  if (checkingAuth) {
+    return (
+      <div style={{ display: 'grid', placeItems: 'center', minHeight: '100vh', background: '#fdfdf9' }}>
+        <p className="muted">Đang tải không gian học tập…</p>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <LoginPage
+        onLogin={profile => {
+          location.hash = '/courses';
+          setUser(profile);
+        }}
+      />
+    );
+  }
+
+  return (
+    <DemoApplication
+      key={user.email}
+      user={user}
+      onLogout={() => {
+        api.clearSession();
+        location.hash = '/login';
+        setUser(null);
+      }}
+    />
+  );
 }
 
 function DemoApplication({ user, onLogout }: { user: DemoUser; onLogout: () => void }) {
@@ -57,6 +113,33 @@ function DemoApplication({ user, onLogout }: { user: DemoUser; onLogout: () => v
     return Promise.resolve();
   }, [storageKey]);
   const notify = useCallback((text: string) => setToast(text), []);
+
+  const refreshCourses = useCallback(async () => {
+    if (!user.isApi) return;
+    try {
+      const apiCourses = await api.listCourses();
+      const mapped: Course[] = apiCourses.map((c, i) => ({
+        id: String(c.course_id),
+        courseId: c.course_id,
+        name: c.name,
+        description: c.description || '',
+        color: courseColors[i % courseColors.length],
+        icon: 'book',
+        updatedAt: c.updated_at || c.created_at || new Date().toISOString(),
+      }));
+      setState(s => ({ ...s, courses: mapped }));
+    } catch (err) {
+      console.warn('Failed to fetch courses from API', err);
+    }
+  }, [user.isApi]);
+
+  // Load courses from backend if using real API
+  useEffect(() => {
+    if (user.isApi) {
+      refreshCourses();
+    }
+  }, [user.isApi, refreshCourses]);
+
   useEffect(() => {
     mounted.current = true;
     update(s => s);
@@ -86,7 +169,6 @@ function DemoApplication({ user, onLogout }: { user: DemoUser; onLogout: () => v
       };
       transition?.skipTransition();
       if ((!entering && !leaving) || !document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) return render();
-      // React must commit before the browser captures the new view: https://react.dev/reference/react-dom/flushSync
       try {
         transition = document.startViewTransition(render);
         transition.ready.catch(() => {});
@@ -96,6 +178,7 @@ function DemoApplication({ user, onLogout }: { user: DemoUser; onLogout: () => v
     window.addEventListener('hashchange', change);
     return () => { window.removeEventListener('hashchange', change); transition?.skipTransition(); };
   }, []);
+
   useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(''), 6500); return () => clearTimeout(timer); }, [toast]);
   useEffect(() => { const timer = setInterval(() => { if (currentState.current.documents.some(d => d.status === 'processing' && (d.readyAt || Infinity) <= Date.now())) update(s => ({ ...s, documents: s.documents.map(d => d.status === 'processing' && (d.readyAt || Infinity) <= Date.now() ? { ...d, status: 'ready' } : d) })); }, 500); return () => clearInterval(timer); }, [update]);
   let courseId = ''; try { courseId = decodeURIComponent(route.match(/^#\/courses\/(.+)$/)?.[1] || ''); } catch { /* Invalid route is rendered as an unavailable course. */ }
