@@ -1,6 +1,21 @@
 # Kết quả kiểm tra frontend RAG Course
 
-Ngày kiểm tra: 29–30/10/2026. Phạm vi: frontend demo trên Windows x64; chưa tích hợp API/RAG.
+Ngày kiểm tra: 29–30/10 và 13/11/2026. Phạm vi: frontend demo trên Windows x64; chưa tích hợp API/RAG.
+
+## Sửa lỗi sau rà soát — 13/11/2026
+
+- Xóa môn học giải phóng tệp và bộ nhớ workspace của môn đó; tệp và bản nháp của môn khác vẫn giữ nguyên.
+- Chuyển lịch sử chat mở tại tin nhắn cuối, kể cả khi hai cuộc có cùng số tin nhắn. Tin nhắn mới trong cuộc đang đọc vẫn giữ vị trí cuộn; gửi câu đầu tiên vẫn giữ focus ô nhập.
+- Hai bài kiểm tra mới tái hiện lỗi trước khi sửa và đều qua sau sửa. Toàn bộ 4 bài logic, 17 bài giao diện, TypeScript và bản build đều qua.
+- Bản Windows đã cập nhật được thử ngoại tuyến bằng dữ liệu tạm riêng: lịch sử/chat mới, bản nháp, kéo/thu gọn cột, tìm nguồn, PDF và cửa sổ hẹp đều qua; không ghi nhận lỗi renderer/console. Nội dung đóng gói khớp bản build từ mã nguồn đã kiểm tra.
+- README được cập nhật theo bản 1.1.6 và bố cục lịch sử/chat/nguồn hiện tại.
+
+## Kiểm tra bố cục workspace — 13/11/2026
+
+- Áp dụng ảnh được chọn: lịch sử chat thật của môn ở trái, trò chuyện ở giữa, nguồn/PDF ở phải. Chat mới nằm trong cột lịch sử; các cuộc chat được nhóm theo ngày và đánh dấu cuộc đang mở. Giữ màu, phông, nội dung chat, hiệu ứng chuyển môn 1,25 giây và các thao tác tài liệu hiện có.
+- Hai cột tiếp tục kéo chỉnh bằng chuột/bàn phím và thu gọn/mở lại. Cửa sổ hẹp mở mỗi lần một cột phủ. Đóng PDF trở về danh sách nguồn, giữ tìm kiếm nguồn và bản nháp.
+- 4 bài logic, 15 bài giao diện, TypeScript và Vite qua. Bản Windows đã cập nhật được thử ngoại tuyến bằng hồ sơ riêng: vị trí cột, lịch sử/chat mới, khóa chuyển chat khi đang trả lời, kéo cột bằng bàn phím, bản nháp, tìm tài liệu, PDF và cửa sổ 800px qua; không ghi nhận lỗi renderer/console trong các luồng thử.
+- Bản cũ được lưu tại `outputs/backups/workspace-before-history-left-2026-11-13`. Chỉ cập nhật bố cục workspace và bản chạy tương ứng; giữ các giới hạn frontend demo/API/RAG đã ghi bên dưới.
 
 Bản 1.0.1 bổ sung thu gọn/mở lại cột bên phải, mở citation tự hiện PDF, và trả focus về nút mở lại khi đóng.
 

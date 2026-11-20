@@ -10,5 +10,9 @@ export function Modal({ title, children, onClose, wide = false }: { title: strin
     dialog.querySelector<HTMLElement>('input:not([type="hidden"]), textarea, select')?.focus();
     return () => { dialog.close(); prior.current?.focus(); };
   }, []);
-  return <dialog ref={ref} className={`modal ${wide ? 'modal-wide' : ''}`} onCancel={e => { e.preventDefault(); onClose(); }} onClick={e => { if (e.target === ref.current) onClose(); }} aria-labelledby="modal-title"><header><h2 id="modal-title">{title}</h2><button className="icon-button" onClick={onClose} aria-label="Đóng hộp thoại"><X size={20} /></button></header>{children}</dialog>;
+  return <dialog ref={ref} className={`modal ${wide ? 'modal-wide' : ''}`} onCancel={e => { e.preventDefault(); onClose(); }} onClick={e => {
+    if (e.target !== e.currentTarget) return;
+    const box = e.currentTarget.getBoundingClientRect();
+    if (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom) onClose();
+  }} aria-labelledby="modal-title"><header><h2 id="modal-title">{title}</h2><button className="icon-button" onClick={onClose} aria-label="Đóng hộp thoại"><X size={20} /></button></header>{children}</dialog>;
 }

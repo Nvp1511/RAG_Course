@@ -8,7 +8,7 @@ export function WorkspaceResizer({ side, value, min, max, onChange }: {
   return <div
     className={`workspace-resizer resize-${side}`}
     role="separator" tabIndex={0} aria-orientation="vertical"
-    aria-label={side === 'left' ? 'Độ rộng cột nguồn' : 'Độ rộng cột bên phải'}
+    aria-label={side === 'left' ? 'Độ rộng cột lịch sử' : 'Độ rộng cột nguồn'}
     aria-valuemin={min} aria-valuemax={max} aria-valuenow={value} aria-valuetext={`${value} pixel`}
     title="Kéo để chỉnh độ rộng. Dùng phím mũi tên khi thanh được chọn."
     onPointerDown={event => {
@@ -31,7 +31,7 @@ export function WorkspaceResizer({ side, value, min, max, onChange }: {
       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
       event.preventDefault();
       const step = event.shiftKey ? 40 : 10;
-      change(event.key === 'Home' ? min : event.key === 'End' ? max : value + (event.key === 'ArrowRight' ? step : -step));
+      change(event.key === 'Home' ? min : event.key === 'End' ? max : value + (event.key === 'ArrowRight' ? step : -step) * (side === 'left' ? 1 : -1));
     }}
   />;
 }

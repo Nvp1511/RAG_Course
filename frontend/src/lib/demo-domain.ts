@@ -7,6 +7,7 @@ export interface Conversation { id: string; courseId: string; title: string; mes
 export interface DemoState { courses: Course[]; documents: SourceDocument[]; conversations: Conversation[] }
 
 export const courseColors = ['sage', 'peach', 'lavender', 'sand', 'blue', 'rose'];
+export const courseIcons = ['database', 'brain', 'network', 'code', 'globe', 'cpu', 'book'];
 export const seedCourses: Course[] = [
   { id: 'database', name: 'Cơ sở dữ liệu', description: 'Từ mô hình quan hệ đến những câu truy vấn SQL đầu tiên.', color: 'sage', icon: 'database', updatedAt: '2026-10-29T08:00:00Z' },
   { id: 'machine-learning', name: 'Nhập môn trí tuệ nhân tạo', description: 'Khám phá cách máy học, suy luận và giải quyết vấn đề.', color: 'peach', icon: 'brain', updatedAt: '2026-10-28T08:00:00Z' },
@@ -44,7 +45,15 @@ export function createDemoAnswer(question: string, documents: SourceDocument[]):
   const source = documents.find(doc => doc.fixture && lessonText[doc.fixture]);
   if (!source || /thời tiết|ngoài tài liệu|giá vàng|bóng đá/i.test(question)) return { content: 'Chưa có đủ bằng chứng để trả lời câu hỏi này. Bản demo chỉ minh họa nội dung từ các tài liệu mẫu; tài liệu bạn tự thêm chưa được dịch vụ RAG phân tích. Bạn có thể thử câu hỏi “Giải thích khái niệm chính” với một nguồn mẫu.', citations: [] };
   const lesson = lessonText[source.fixture!];
-  return { content: `Dựa trên nguồn mẫu bạn đã chọn, đây là những điểm cần nắm:\n\n${source.excerpt}\n\n${lesson.details.map((text, i) => `${i + 1}. ${text}`).join('\n\n')}\n\nBạn có thể mở trích dẫn bên dưới để đối chiếu với trang tài liệu. Đây là câu trả lời mẫu được chuẩn bị sẵn, không phải kết quả gọi AI.`, citations: [{ documentId: source.id, filename: source.name, page: 1, excerpt: source.excerpt || lesson.excerpt }] };
+  const citation = { documentId: source.id, filename: source.name, page: 1, excerpt: source.excerpt || lesson.excerpt };
+  const footer = 'Bạn có thể mở trích dẫn bên dưới để đối chiếu với trang tài liệu. Đây là câu trả lời mẫu được chuẩn bị sẵn, không phải kết quả gọi AI.';
+  if (/tóm tắt/i.test(question)) {
+    return { content: `Tóm tắt trọng tâm về **${lesson.title}**:\n\n• Tổng quan: ${source.excerpt}\n${lesson.details.map(text => `• ${text}`).join('\n')}\n\n${footer}`, citations: [citation] };
+  }
+  if (/ví dụ/i.test(question)) {
+    return { content: `Dưới đây là ví dụ minh họa và lưu ý thực hành cho **${lesson.title}**:\n\n• Ví dụ điển hình: ${lesson.details[0]}\n• Ứng dụng thực tế: ${lesson.details[1]}\n• Lưu ý quan trọng: ${lesson.details[2]}\n\n${footer}`, citations: [citation] };
+  }
+  return { content: `Dựa trên nguồn mẫu bạn đã chọn, đây là những điểm cần nắm:\n\n${source.excerpt}\n\n${lesson.details.map((text, i) => `${i + 1}. ${text}`).join('\n\n')}\n\n${footer}`, citations: [citation] };
 }
 
 export function readDemoState(key: string): DemoState {
@@ -53,7 +62,7 @@ export function readDemoState(key: string): DemoState {
     if (!data || typeof data !== 'object') return createSeedState();
     const state = data as DemoState;
     if (!Array.isArray(state.courses) || !Array.isArray(state.documents) || !Array.isArray(state.conversations)) return createSeedState();
-    if (!state.courses.every(c => typeof c.id === 'string' && typeof c.name === 'string' && typeof c.description === 'string' && typeof c.updatedAt === 'string' && Number.isFinite(Date.parse(c.updatedAt)) && ['database', 'brain', 'network', 'code', 'globe', 'cpu', 'book'].includes(c.icon) && courseColors.includes(c.color))) return createSeedState();
+    if (!state.courses.every(c => typeof c.id === 'string' && typeof c.name === 'string' && typeof c.description === 'string' && typeof c.updatedAt === 'string' && Number.isFinite(Date.parse(c.updatedAt)) && courseIcons.includes(c.icon) && courseColors.includes(c.color))) return createSeedState();
     if (!state.documents.every(d => typeof d.id === 'string' && typeof d.courseId === 'string' && typeof d.name === 'string' && Number.isFinite(d.size) && d.size >= 0 && (d.excerpt === undefined || typeof d.excerpt === 'string') && ['ready', 'failed', 'processing'].includes(d.status) && (!d.fixture || Object.hasOwn(lessonText, d.fixture)))) return createSeedState();
     if (!state.conversations.every(c => typeof c.id === 'string' && typeof c.courseId === 'string' && typeof c.title === 'string' && typeof c.updatedAt === 'string' && Number.isFinite(Date.parse(c.updatedAt)) && Array.isArray(c.messages) && c.messages.every(m => typeof m.id === 'string' && ['user', 'assistant'].includes(m.role) && typeof m.content === 'string' && Array.isArray(m.citations) && m.citations.every(s => typeof s.documentId === 'string' && typeof s.filename === 'string' && typeof s.excerpt === 'string' && Number.isInteger(s.page) && s.page > 0)))) return createSeedState();
     return state;
