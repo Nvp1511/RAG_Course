@@ -4,12 +4,32 @@ import type { Course, DemoState } from '../../lib/demo-domain';
 import { courseColors, courseIcons, validateCourse } from '../../lib/demo-domain';
 import { Modal } from '../../components/Modal';
 import { useMenuDismiss } from '../../components/use-menu-dismiss';
+import { api } from '../../lib/api';
 
 const icons: Record<string, typeof Database> = { database: Database, brain: Brain, network: Network, code: Code2, globe: Globe, cpu: Cpu, book: BookOpen };
 const iconLabels: Record<string, string> = { database: 'Dữ liệu', brain: 'Trí tuệ', network: 'Mạng', code: 'Lập trình', globe: 'Web', cpu: 'Hệ thống', book: 'Sách' };
 export function CourseIcon({ course, size = 25 }: { course: Course; size?: number }) { const Icon = icons[course.icon] || BookOpen; return <Icon size={size} strokeWidth={1.6} aria-hidden="true" />; }
 export interface CourseListView { query: string; sort: string; list: boolean }
-export function CoursesPage({ state, update, onOpen, notify, view, onViewChange }: { state: DemoState; update: (fn: (s: DemoState) => DemoState) => void; onOpen: (id: string) => void; notify: (text: string) => void; view: CourseListView; onViewChange: (view: CourseListView) => void }) {
+
+export function CoursesPage({
+  state,
+  update,
+  onOpen,
+  notify,
+  view,
+  onViewChange,
+  user,
+  onRefresh,
+}: {
+  state: DemoState;
+  update: (fn: (s: DemoState) => DemoState) => void;
+  onOpen: (id: string) => void;
+  notify: (text: string) => void;
+  view: CourseListView;
+  onViewChange: (view: CourseListView) => void;
+  user?: DemoUser;
+  onRefresh?: () => Promise<void>;
+}) {
   const { query, sort, list } = view;
   const [editing, setEditing] = useState<Course | 'new' | null>(null);
   const [deleting, setDeleting] = useState<Course | null>(null);
@@ -24,6 +44,7 @@ export function CoursesPage({ state, update, onOpen, notify, view, onViewChange 
     const course: Course = { id: editing === 'new' ? crypto.randomUUID() : editing!.id, name: name.trim(), description: description.trim(), color, icon, updatedAt: new Date().toISOString() };
     update(s => ({ ...s, courses: editing === 'new' ? [course, ...s.courses] : s.courses.map(c => c.id === course.id ? course : c) })); if (editing === 'new') onViewChange({ ...view, query: '' }); setEditing(null); notify(editing === 'new' ? 'Đã tạo môn học. Bạn có thể mở và thêm tài liệu.' : 'Đã cập nhật môn học.');
   }
+
   return <main className="courses-page">
     <section className="course-hero"><div className="hero-copy"><span className="eyebrow">GÓC HỌC TẬP CỦA BẠN</span><h1>Mọi kiến thức,<br /><em>một không gian.</em></h1><p>Tập hợp tài liệu, trò chuyện với kiến thức<br className="desktop-break" /> và tìm câu trả lời có căn cứ.</p></div><div className="hero-art" aria-hidden="true"><div className="art-grid" /><div className="art-sheet sheet-back" /><div className="art-sheet sheet-front"><span className="art-eyebrow">MỖI NGÀY MỘT ĐIỀU MỚI</span><BookOpen size={52} strokeWidth={1.1} /><span className="art-rule" /><span className="art-rule small" /><span className="art-sticker"><Sparkles size={14} /> Hiểu sâu hơn.</span></div><span className="art-star">✳</span><span className="art-caption">MAKE ROOM<br />FOR WHAT YOU KNOW.</span></div></section>
     <section className="courses-section"><div className="section-heading"><div><h2>Môn học của tôi <span>{state.courses.length.toString().padStart(2, '0')}</span></h2><p>Mở một môn học để tiếp tục khám phá.</p></div><button className="button button-primary" onClick={() => openForm()}><Plus size={18} /> Tạo môn học</button></div>

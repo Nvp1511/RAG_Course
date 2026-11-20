@@ -2,14 +2,18 @@ import { useState, type FormEvent } from 'react';
 import { ArrowLeft, ArrowRight, Eye, EyeOff, FileText, Quote, Sparkles, ShieldCheck } from 'lucide-react';
 import { Brand } from '../../components/Brand';
 import type { DemoUser } from '../../lib/demo-domain';
+import { api } from '../../lib/api';
+
+type AuthMode = 'login' | 'register' | 'verify' | 'forgot' | 'reset';
 
 export function LoginPage({ onLogin }: { onLogin: (user: DemoUser) => void }) {
-  const [register, setRegister] = useState(false);
+  const [mode, setMode] = useState<AuthMode>('login');
   const [email, setEmail] = useState('');
   const [name, setName] = useState('');
   const [registeredUser, setRegisteredUser] = useState<{ email: string; name: string } | null>(null);
   const [password, setPassword] = useState('');
   const [confirmation, setConfirmation] = useState('');
+  const [otpCode, setOtpCode] = useState('');
   const [visible, setVisible] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
