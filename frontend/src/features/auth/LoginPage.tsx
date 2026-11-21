@@ -1,12 +1,12 @@
 import { useState, useEffect, type FormEvent } from 'react';
-import { ArrowRight, Eye, EyeOff, FileText, Quote, Sparkles, ShieldCheck, KeyRound, RefreshCw, ArrowLeft } from 'lucide-react';
+import { ArrowRight, Eye, EyeOff, FileText, Quote, Sparkles, KeyRound, RefreshCw, ArrowLeft } from 'lucide-react';
 import { Brand } from '../../components/Brand';
-import type { DemoUser } from '../../lib/demo-domain';
+import { friendlyAuthError, normalizeAccountId, validateUsername, type User } from '../../lib/domain';
 import { api } from '../../lib/api';
 
 type AuthMode = 'login' | 'register' | 'verify' | 'forgot' | 'reset';
 
-export function LoginPage({ onLogin }: { onLogin: (user: DemoUser) => void }) {
+export function LoginPage({ onLogin, initialNotice = '' }: { onLogin: (user: User) => void; initialNotice?: string }) {
   const [mode, setMode] = useState<AuthMode>('login');
   const [email, setEmail] = useState('');
   const [username, setUsername] = useState('');
@@ -15,17 +15,25 @@ export function LoginPage({ onLogin }: { onLogin: (user: DemoUser) => void }) {
   const [otpCode, setOtpCode] = useState('');
   const [visible, setVisible] = useState(false);
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
+  const [notice, setNotice] = useState(initialNotice);
   const [busy, setBusy] = useState(false);
   const [backendLive, setBackendLive] = useState<boolean | null>(null);
 
   useEffect(() => {
     let mounted = true;
-    api.checkHealth().then(live => {
-      if (mounted) setBackendLive(live);
-    });
+    // Kiểm tra kết nối; nếu chưa có thì thử lại mỗi 5 giây (vd. backend đang khởi động)
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = () => {
+      api.checkHealth().then(live => {
+        if (!mounted) return;
+        setBackendLive(live);
+        if (!live) timer = setTimeout(check, 5000);
+      });
+    };
+    check();
     return () => {
       mounted = false;
+      if (timer) clearTimeout(timer);
     };
   }, []);
 
@@ -40,31 +48,33 @@ export function LoginPage({ onLogin }: { onLogin: (user: DemoUser) => void }) {
 
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if (busy) return;
     setError('');
     setNotice('');
 
     // --- Mode: REGISTER ---
     if (mode === 'register') {
-      const cleanUsername = (username.trim() || email.split('@')[0]).trim();
-      if (cleanUsername.length < 2) return setError('Tên tài khoản cần ít nhất 2 ký tự.');
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) return setError('Vui lòng nhập địa chỉ email hợp lệ.');
+      const usernameError = validateUsername(username);
+      if (usernameError) return setError(usernameError);
+      const cleanUsername = normalizeAccountId(username);
+      const cleanEmail = normalizeAccountId(email);
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) return setError('Vui lòng nhập địa chỉ email hợp lệ.');
       if (password.length < 8) return setError('Mật khẩu cần ít nhất 8 ký tự theo yêu cầu bảo mật.');
       if (password !== confirmation) return setError('Mật khẩu xác nhận chưa khớp.');
 
       setBusy(true);
       try {
-        await api.register(cleanUsername, email.trim(), password);
+        const created = await api.register(cleanUsername, cleanEmail, password);
         setBusy(false);
+        // Bước xác thực OTP dùng đúng email đã lưu (chữ thường)
+        setEmail(cleanEmail);
         setMode('verify');
-        setNotice('Đã gửi mã OTP đến email của bạn. Vui lòng nhập mã để hoàn tất đăng ký.');
+        setNotice(created.email_sent === false
+          ? 'Tài khoản đã được tạo nhưng máy chủ chưa gửi được email OTP. Bấm "Gửi lại mã OTP" để thử lại.'
+          : 'Đã gửi mã OTP đến email của bạn. Vui lòng nhập mã để hoàn tất đăng ký.');
       } catch (err) {
         setBusy(false);
-        const msg = err instanceof Error ? err.message : 'Đăng ký không thành công.';
-        // Fallback for offline demo if user typed error test
-        if (email.toLowerCase() === 'error@example.com') {
-          return setError('Không thể đăng nhập (kịch bản lỗi demo). Hãy thử email khác.');
-        }
-        setError(msg);
+        setError(err instanceof Error ? friendlyAuthError(err.message) : 'Đăng ký không thành công.');
       }
       return;
     }
@@ -90,7 +100,7 @@ export function LoginPage({ onLogin }: { onLogin: (user: DemoUser) => void }) {
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) return setError('Vui lòng nhập địa chỉ email hợp lệ.');
       setBusy(true);
       try {
-        const res = await api.forgotPassword(email.trim());
+        const res = await api.forgotPassword(normalizeAccountId(email));
         setBusy(false);
         setMode('reset');
         setNotice(res.message || 'Nếu email tồn tại, mã khôi phục đã được gửi.');
@@ -108,7 +118,7 @@ export function LoginPage({ onLogin }: { onLogin: (user: DemoUser) => void }) {
       if (password !== confirmation) return setError('Mật khẩu xác nhận chưa khớp.');
       setBusy(true);
       try {
-        const res = await api.resetPassword(email.trim(), otpCode.trim(), password);
+        const res = await api.resetPassword(normalizeAccountId(email), otpCode.trim(), password);
         setBusy(false);
         switchMode('login');
         setNotice(res.message || 'Đặt lại mật khẩu thành công! Bạn có thể đăng nhập ngay.');
@@ -122,44 +132,38 @@ export function LoginPage({ onLogin }: { onLogin: (user: DemoUser) => void }) {
     // --- Mode: LOGIN ---
     const userOrEmail = email.trim();
     if (!userOrEmail) return setError('Vui lòng nhập email hoặc tên đăng nhập.');
-    if (password.length < 6) return setError('Mật khẩu cần ít nhất 6 ký tự.');
-
-    if (userOrEmail.toLowerCase() === 'error@example.com') {
-      return setError('Không thể đăng nhập (kịch bản lỗi demo). Hãy thử email khác.');
-    }
+    if (!password) return setError('Vui lòng nhập mật khẩu.');
 
     setBusy(true);
     try {
-      const res = await api.login(userOrEmail, password);
+      const lowered = normalizeAccountId(userOrEmail);
+      let res;
+      try {
+        res = await api.login(lowered, password);
+      } catch (firstError) {
+        // Tài khoản đăng ký trước đây có thể còn chữ hoa trong tên/email
+        const status = (firstError as { status?: number }).status;
+        if (status !== 401 || lowered === userOrEmail) throw firstError;
+        res = await api.login(userOrEmail, password);
+      }
       setBusy(false);
-      onLogin({
-        name: res.user.username,
-        email: res.user.email,
-        id: res.user.id,
-        isApi: true,
-      });
+      onLogin({ id: res.user.id, name: res.user.username, email: res.user.email });
       setPassword('');
     } catch (err) {
       setBusy(false);
       const msg = err instanceof Error ? err.message : 'Đăng nhập không thành công.';
       if (msg.includes('chưa được xác thực')) {
-        setNotice(msg);
         setMode('verify');
+        if (userOrEmail.includes('@')) {
+          setEmail(normalizeAccountId(userOrEmail));
+          setNotice(msg);
+        } else {
+          setEmail('');
+          setNotice('Tài khoản chưa được xác thực. Nhập email của tài khoản rồi bấm "Gửi lại mã OTP" để nhận mã.');
+        }
         return;
       }
-
-      // If backend is not available or mock credentials
-      if (userOrEmail === 'demo@ragcourse.local' || backendLive === false) {
-        onLogin({
-          email: userOrEmail,
-          name: username.trim() || (userOrEmail.startsWith('demo@') ? 'Minh Anh' : userOrEmail.split('@')[0]),
-          isApi: false,
-        });
-        setPassword('');
-        return;
-      }
-
-      setError(msg);
+      setError(friendlyAuthError(msg));
     }
   }
 
@@ -183,18 +187,9 @@ export function LoginPage({ onLogin }: { onLogin: (user: DemoUser) => void }) {
       <section className="auth-story">
         <Brand />
         <div className="story-content">
-          <div className="eyebrow">
-            <span className="status-dot" /> KHÔNG GIAN HỌC TẬP CỦA BẠN
-          </div>
-          <h1>
-            Biến tài liệu thành
-            <br />
-            <em>hiểu biết.</em>
-          </h1>
+          <h1>Hỏi đáp ngay trên giáo trình của bạn</h1>
           <p>
-            Tập hợp những điều bạn đang học.
-            <br />
-            Đặt câu hỏi. Khám phá kết nối. Hiểu sâu hơn.
+            Tải lên bài giảng, giáo trình của từng môn. Đặt câu hỏi và nhận câu trả lời kèm nguồn trích dẫn để đối chiếu với tài liệu gốc.
           </p>
           <div className="learning-illustration" aria-hidden="true">
             <div className="orbit orbit-one" />
@@ -206,19 +201,19 @@ export function LoginPage({ onLogin }: { onLogin: (user: DemoUser) => void }) {
               <span className="paper-icon">
                 <FileText size={24} />
               </span>
-              <b>Những ý tưởng lớn</b>
+              <b>Cơ sở dữ liệu.pdf</b>
               <span className="paper-line" />
               <span className="paper-line short" />
               <span className="paper-line" />
               <span className="paper-line medium" />
-              <div className="paper-highlight">Bắt đầu từ một câu hỏi.</div>
+              <div className="paper-highlight">Khóa chính là gì?</div>
             </div>
             <div className="floating-quote">
               <Quote size={18} />
               <span>
-                Kiến thức kết nối,
+                Câu trả lời luôn ghi rõ
                 <br />
-                <strong>ý tưởng mở ra.</strong>
+                <strong>trích từ tài liệu nào.</strong>
               </span>
             </div>
             <span className="illustration-dot dot-one" />
@@ -226,18 +221,21 @@ export function LoginPage({ onLogin }: { onLogin: (user: DemoUser) => void }) {
           </div>
         </div>
         <footer className="story-footer">
-          <span>Được thiết kế cho những trí tò mò.</span>
-          <span>RAG Course · 2026</span>
+          <span>© 2026 RAG Course</span>
         </footer>
       </section>
 
       <section className="auth-form-side">
-        <span className="demo-badge">
-          <span className="status-dot" style={{ background: backendLive === true ? '#438a4d' : backendLive === false ? '#c07d39' : '#888' }} />
-          {backendLive === true ? 'Backend: Đang kết nối' : backendLive === false ? 'Bản trải nghiệm frontend (Offline)' : 'Đang kiểm tra kết nối…'}
+        <span className="status-badge">
+          <span className="status-dot" style={{ background: backendLive === true ? '#438a4d' : backendLive === false ? '#c0533a' : '#888' }} />
+          {backendLive === true ? 'Máy chủ: Sẵn sàng' : backendLive === false ? 'Không kết nối được máy chủ' : 'Đang kiểm tra kết nối…'}
         </span>
         <div className="auth-form-wrap">
-          <span className="mini-label">BẮT ĐẦU HÀNH TRÌNH CỦA BẠN</span>
+          {mode !== 'login' && (
+            <button type="button" className="auth-back-button" disabled={busy} onClick={() => switchMode('login')}>
+              <ArrowLeft size={15} /> Quay lại đăng nhập
+            </button>
+          )}
           <h2>
             {mode === 'login' && 'Chào mừng trở lại'}
             {mode === 'register' && 'Tạo tài khoản'}
@@ -257,21 +255,25 @@ export function LoginPage({ onLogin }: { onLogin: (user: DemoUser) => void }) {
             {/* Mode: REGISTER */}
             {mode === 'register' && (
               <label>
-                Tên tài khoản (Username)
+                Tên đăng nhập
                 <input
                   autoComplete="username"
                   value={username}
                   maxLength={60}
-                  onChange={e => setUsername(e.target.value)}
+                  onChange={e => setUsername(e.target.value.replace(/\s/g, ''))}
                   placeholder="ví dụ: minhanh"
+                  aria-describedby="username-hint"
                   required
                 />
+                <small id="username-hint" className="field-hint">
+                  2–60 ký tự, không có khoảng trắng và dấu @. Không phân biệt chữ hoa, chữ thường.
+                </small>
               </label>
             )}
 
             {/* Email field (for login, register, verify, forgot, reset) */}
             <label>
-              Email hoặc Tên đăng nhập
+              {mode === 'login' ? 'Email hoặc tên đăng nhập' : 'Email'}
               <input
                 type={mode === 'register' || mode === 'forgot' ? 'email' : 'text'}
                 autoComplete="email"
@@ -330,14 +332,25 @@ export function LoginPage({ onLogin }: { onLogin: (user: DemoUser) => void }) {
             {(mode === 'register' || mode === 'reset') && (
               <label>
                 Xác nhận mật khẩu
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={confirmation}
-                  onChange={e => setConfirmation(e.target.value)}
-                  required
-                  placeholder="Nhập lại mật khẩu"
-                />
+                <div className="password-input">
+                  <input
+                    type={visible ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={confirmation}
+                    maxLength={100}
+                    onChange={e => setConfirmation(e.target.value)}
+                    required
+                    placeholder="Nhập lại mật khẩu"
+                  />
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label={visible ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
+                    onClick={() => setVisible(!visible)}
+                  >
+                    {visible ? <EyeOff size={18} /> : <Eye size={18} />}
+                  </button>
+                </div>
               </label>
             )}
 
@@ -385,68 +398,31 @@ export function LoginPage({ onLogin }: { onLogin: (user: DemoUser) => void }) {
           {mode === 'login' && (
             <p className="auth-switch">
               Chưa có tài khoản?{' '}
-              <button onClick={() => switchMode('register')}>Đăng ký ngay</button>
+              <button type="button" disabled={busy} onClick={() => switchMode('register')}>Đăng ký ngay</button>
             </p>
           )}
 
           {mode === 'register' && (
             <p className="auth-switch">
               Bạn đã có tài khoản?{' '}
-              <button onClick={() => switchMode('login')}>Đăng nhập</button>
+              <button type="button" disabled={busy} onClick={() => switchMode('login')}>Đăng nhập</button>
             </p>
           )}
 
           {mode === 'verify' && (
-            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 18, fontSize: 14 }}>
-              <button
-                type="button"
-                className="text-button"
-                disabled={busy}
-                onClick={handleResendOtp}
-              >
+            <div style={{ marginTop: 18, fontSize: 14 }}>
+              <button type="button" className="text-button" disabled={busy} onClick={handleResendOtp}>
                 <RefreshCw size={14} className={busy ? 'spin' : ''} /> Gửi lại mã OTP
               </button>
-              <button
-                type="button"
-                className="text-button"
-                onClick={() => switchMode('login')}
-              >
-                <ArrowLeft size={14} /> Về đăng nhập
-              </button>
             </div>
           )}
 
-          {(mode === 'forgot' || mode === 'reset') && (
-            <p className="auth-switch">
-              <button onClick={() => switchMode('login')}>
-                <ArrowLeft size={14} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                Quay lại đăng nhập
-              </button>
+          {backendLive === false && (
+            <p className="form-error" role="alert">
+              Không kết nối được máy chủ RAG Course. Hãy kiểm tra backend đã chạy ở cổng 8000.
             </p>
           )}
-
-          <div className="demo-hint">
-            <ShieldCheck size={19} />
-            <div>
-              <strong>Thử ngay hoặc trải nghiệm nhanh</strong>
-              <p>
-                Có thể đăng nhập bằng tài khoản backend thật, hoặc dùng <b>demo@ragcourse.local</b> / <b>demo123</b> để trải nghiệm giao diện ngay.
-              </p>
-              <button
-                onClick={() =>
-                  onLogin({
-                    name: 'Minh Anh',
-                    email: 'demo@ragcourse.local',
-                    isApi: false,
-                  })
-                }
-              >
-                Khám phá với tài khoản demo <ArrowRight size={14} />
-              </button>
-            </div>
-          </div>
         </div>
-        <footer className="auth-footer">Tài liệu của bạn. Nhịp học của bạn.</footer>
       </section>
     </main>
   );

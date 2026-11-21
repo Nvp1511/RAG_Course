@@ -5,8 +5,23 @@ echo   Khoi dong he thong RAG Course (Backend + Desktop App)
 echo ========================================================
 echo.
 
+rem Chon virtualenv CO DU thu vien (backend\.venv hoac .venv o thu muc goc)
+set "VENV_DIR="
+for %%V in ("%~dp0backend\.venv" "%~dp0.venv") do (
+  if not defined VENV_DIR if exist "%%~V\Scripts\python.exe" (
+    "%%~V\Scripts\python.exe" -c "import fastapi, uvicorn, chromadb, google.genai" >nul 2>&1 && set "VENV_DIR=%%~V"
+  )
+)
+if not defined VENV_DIR (
+  echo [LOI] Khong tim thay virtualenv co du thu vien.
+  echo       Hay chay: python -m venv .venv ^&^& .venv\Scripts\pip install -r backend\requirements.txt
+  pause
+  exit /b 1
+)
+echo Dung virtualenv: %VENV_DIR%
+
 echo [1/3] Dang khoi dong Backend FastAPI tai cong 8000...
-start "RAG Course - Backend FastAPI" /min cmd /k "cd /d %~dp0backend && .venv\Scripts\activate.bat && uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload"
+start "RAG Course - Backend FastAPI" /min cmd /k "cd /d "%~dp0backend" && "%VENV_DIR%\Scripts\python.exe" -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload"
 
 ping 127.0.0.1 -n 3 >nul
 

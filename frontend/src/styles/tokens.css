@@ -1,19 +1,29 @@
+@font-face { font-family: 'Be Vietnam Pro'; src: url('/fonts/be-vietnam-pro/BeVietnamPro-Regular.ttf') format('truetype'); font-weight: 400; font-style: normal; font-display: swap; }
+@font-face { font-family: 'Be Vietnam Pro'; src: url('/fonts/be-vietnam-pro/BeVietnamPro-Medium.ttf') format('truetype'); font-weight: 500; font-style: normal; font-display: swap; }
+@font-face { font-family: 'Be Vietnam Pro'; src: url('/fonts/be-vietnam-pro/BeVietnamPro-SemiBold.ttf') format('truetype'); font-weight: 600; font-style: normal; font-display: swap; }
+@font-face { font-family: 'Be Vietnam Pro'; src: url('/fonts/be-vietnam-pro/BeVietnamPro-Bold.ttf') format('truetype'); font-weight: 700; font-style: normal; font-display: swap; }
+
 :root {
-  font-family: 'Segoe UI', system-ui, sans-serif;
+  font-family: var(--font);
   color: #273b34;
   background: #f7f7f2;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
+  --font: 'Be Vietnam Pro', 'Segoe UI', system-ui, sans-serif;
   --ink: #273b34;
-  --muted: #68756e;
+  --muted: #556259; /* chữ phụ: tương phản ~6:1 trên nền trang */
   --primary: #264f3c;
   --primary-hover: #193d2b;
   --surface: #fff;
   --border: #e1e5dc;
   --subtle: #f4f5ef;
   --danger: #a43838;
-  --radius: 12px;
+  --radius: 10px;
+  --radius-sm: 6px;
+  --radius-lg: 16px;
+  --shadow-sm: 0 1px 2px #1d33240f, 0 2px 8px #1d33240a;
+  --shadow-lg: 0 12px 40px #1b382b24;
 }
 .theme-sage { --course-bg: #e7ede1; --course-ink: #3e5b43; background-color: var(--course-bg); color: var(--course-ink); }
 .theme-peach { --course-bg: #f5e7db; --course-ink: #89523d; background-color: var(--course-bg); color: var(--course-ink); }

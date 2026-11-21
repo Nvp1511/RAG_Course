@@ -3,7 +3,22 @@
  * Kết nối Frontend React với Backend FastAPI
  */
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
+function defaultApiBase(): string {
+  const configured = import.meta.env.VITE_API_BASE_URL;
+  if (configured) return configured;
+  // App Electron đã đóng gói chạy ở app://local, không có proxy của Vite nên phải gọi thẳng backend
+  if (typeof location !== 'undefined' && location.protocol === 'app:') return 'http://127.0.0.1:8000';
+  return '';
+}
+
+const API_BASE = defaultApiBase();
+
+// Được App đăng ký: gọi khi token hết hạn/không hợp lệ để đưa người dùng về màn hình đăng nhập
+let unauthorizedHandler: (() => void) | null = null;
+// Được App đăng ký: báo khi mất / có lại kết nối tới máy chủ (dùng để hiện cảnh báo mất kết nối)
+let connectionHandler: ((online: boolean) => void) | null = null;
+
+const OFFLINE_MESSAGE = 'Không kết nối được máy chủ RAG Course. Vui lòng thử lại sau ít phút.';
 
 export interface ApiUser {
   id: number;
@@ -11,6 +26,11 @@ export interface ApiUser {
   email: string;
   is_verified: boolean;
   created_at: string;
+}
+
+export interface RegisterResponse extends ApiUser {
+  /** false: tài khoản đã tạo nhưng máy chủ chưa gửi được email OTP */
+  email_sent?: boolean;
 }
 
 export interface TokenResponse {
@@ -62,6 +82,8 @@ export interface IndexResponse {
   course_id: number;
   total_documents: number;
   total_chunks: number;
+  new_chunks?: number;
+  failed_files?: string[];
   message: string;
 }
 
@@ -86,6 +108,14 @@ const TOKEN_KEY = 'rag_course_token';
 const USER_KEY = 'rag_course_user';
 
 export const api = {
+  setUnauthorizedHandler(handler: (() => void) | null) {
+    unauthorizedHandler = handler;
+  },
+
+  setConnectionHandler(handler: ((online: boolean) => void) | null) {
+    connectionHandler = handler;
+  },
+
   // --- Auth Token Helpers ---
   getToken(): string | null {
     try {
@@ -139,8 +169,16 @@ export const api = {
     try {
       res = await fetch(url, { ...options, headers });
     } catch (err) {
-      throw new ApiError(0, 'Không thể kết nối đến máy chủ Backend. Vui lòng kiểm tra lại dịch vụ.');
+      connectionHandler?.(false);
+      throw new ApiError(0, OFFLINE_MESSAGE);
     }
+
+    // Qua proxy của Vite (bản dev), máy chủ tắt sẽ trả 502/504 thay vì lỗi mạng
+    if (res.status === 502 || res.status === 504) {
+      connectionHandler?.(false);
+      throw new ApiError(0, OFFLINE_MESSAGE);
+    }
+    connectionHandler?.(true);
 
     if (!res.ok) {
       let detail = `Lỗi ${res.status}`;
@@ -157,9 +195,10 @@ export const api = {
         detail = res.statusText || detail;
       }
 
-      if (res.status === 401) {
-        // Token hết hạn hoặc không hợp lệ
+      if (res.status === 401 && token) {
+        // Token hết hạn hoặc không hợp lệ: xóa phiên và đưa về màn hình đăng nhập
         this.clearSession();
+        unauthorizedHandler?.();
       }
 
       throw new ApiError(res.status, detail);
@@ -183,8 +222,8 @@ export const api = {
   },
 
   // --- Auth Endpoints ---
-  async register(username: string, email: string, password: string): Promise<ApiUser> {
-    return this.request<ApiUser>('/api/auth/register', {
+  async register(username: string, email: string, password: string): Promise<RegisterResponse> {
+    return this.request<RegisterResponse>('/api/auth/register', {
       method: 'POST',
       body: JSON.stringify({ username, email, password }),
     });
@@ -289,8 +328,22 @@ export const api = {
     const headers = new Headers();
     if (token) headers.set('Authorization', `Bearer ${token}`);
 
-    const res = await fetch(this.getFileDownloadUrl(fileId), { headers });
+    let res: Response;
+    try {
+      res = await fetch(this.getFileDownloadUrl(fileId), { headers });
+    } catch {
+      connectionHandler?.(false);
+      throw new ApiError(0, OFFLINE_MESSAGE);
+    }
+    if (res.status === 502 || res.status === 504) {
+      connectionHandler?.(false);
+      throw new ApiError(0, OFFLINE_MESSAGE);
+    }
     if (!res.ok) {
+      if (res.status === 401 && token) {
+        this.clearSession();
+        unauthorizedHandler?.();
+      }
       throw new ApiError(res.status, 'Không thể tải file từ máy chủ');
     }
     return res.blob();
@@ -303,10 +356,10 @@ export const api = {
     });
   },
 
-  async askQuestion(courseId: number | string, question: string, topK: number = 4): Promise<AskResponse> {
+  async askQuestion(courseId: number | string, question: string, topK: number = 4, documentIds?: number[]): Promise<AskResponse> {
     return this.request<AskResponse>(`/api/courses/${courseId}/ask`, {
       method: 'POST',
-      body: JSON.stringify({ question, top_k: topK }),
+      body: JSON.stringify({ question, top_k: topK, document_ids: documentIds }),
     });
   },
 
@@ -330,11 +383,12 @@ export const api = {
     courseId: number | string,
     chatId: number | string,
     question: string,
-    topK: number = 4
+    topK: number = 4,
+    documentIds?: number[]
   ): Promise<SendMessageResponse> {
     return this.request<SendMessageResponse>(`/api/courses/${courseId}/chats/${chatId}/messages`, {
       method: 'POST',
-      body: JSON.stringify({ question, top_k: topK }),
+      body: JSON.stringify({ question, top_k: topK, document_ids: documentIds }),
     });
   },
 

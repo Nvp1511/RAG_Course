@@ -1,42 +1,51 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { ChevronDown, LogOut, RotateCcw, Settings2, HelpCircle, BookOpen, X, CheckCircle2 } from 'lucide-react';
+import { ChevronDown, LogOut, HelpCircle, BookOpen, X, CheckCircle2, CircleAlert, KeyRound, WifiOff } from 'lucide-react';
 import { Brand } from '../components/Brand';
 import { Modal } from '../components/Modal';
 import { LoginPage } from '../features/auth/LoginPage';
+import { ChangePasswordDialog } from '../features/auth/ChangePasswordDialog';
 import { CoursesPage, type CourseListView } from '../features/courses/CoursesPage';
 import { useMenuDismiss } from '../components/use-menu-dismiss';
 import { CourseWorkspacePage, type WorkspaceMemory } from '../features/courses/CourseWorkspacePage';
-import { createSeedState, readDemoState, courseColors, type DemoUser, type DemoState, type Course } from '../lib/demo-domain';
+import { emptyState, readCourseAppearance, resolveAppearance, type AppState, type Course, type User } from '../lib/domain';
 import { api } from '../lib/api';
+import { mapApiDocs, mapApiSessions } from '../lib/mappers';
 
 export function App() {
-  const [user, setUser] = useState<DemoUser | null>(null);
+  const [user, setUser] = useState<User | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
+  const [authNotice, setAuthNotice] = useState('');
 
-  // Check saved session on startup
+  // Token hết hạn giữa chừng: quay về màn hình đăng nhập (kèm lý do) thay vì để mọi lệnh gọi đều lỗi
   useEffect(() => {
-    const token = api.getToken();
-    if (!token) {
+    api.setUnauthorizedHandler(() => {
+      location.hash = '/login';
+      setAuthNotice('Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.');
+      setUser(null);
+    });
+    return () => api.setUnauthorizedHandler(null);
+  }, []);
+
+  // Khôi phục phiên đăng nhập đã lưu
+  useEffect(() => {
+    if (!api.getToken()) {
       setCheckingAuth(false);
       return;
     }
-
     api.getMe()
-      .then(me => {
-        setUser({
-          name: me.username,
-          email: me.email,
-          id: me.id,
-          isApi: true,
-        });
+      .then(me => setUser({ id: me.id, name: me.username, email: me.email }))
+      .catch(err => {
+        const status = (err as { status?: number }).status;
+        const saved = api.getSavedUser();
+        if (status === 0 && saved) {
+          // Chỉ là chưa kết nối được máy chủ (vd. backend đang khởi động): giữ phiên, ứng dụng sẽ hiện cảnh báo
+          setUser({ id: saved.id, name: saved.username, email: saved.email });
+        } else {
+          api.clearSession();
+        }
       })
-      .catch(() => {
-        api.clearSession();
-      })
-      .finally(() => {
-        setCheckingAuth(false);
-      });
+      .finally(() => setCheckingAuth(false));
   }, []);
 
   if (checkingAuth) {
@@ -50,8 +59,10 @@ export function App() {
   if (!user) {
     return (
       <LoginPage
+        initialNotice={authNotice}
         onLogin={profile => {
           location.hash = '/courses';
+          setAuthNotice('');
           setUser(profile);
         }}
       />
@@ -59,7 +70,7 @@ export function App() {
   }
 
   return (
-    <DemoApplication
+    <AppShell
       key={user.email}
       user={user}
       onLogout={() => {
@@ -71,49 +82,102 @@ export function App() {
   );
 }
 
-function DemoApplication({ user, onLogout }: { user: DemoUser; onLogout: () => void }) {
-  const storageKey = `rag-course-demo-v1:${user.email}`;
-  const [state, setState] = useState<DemoState>(() => readDemoState(storageKey));
+function AppShell({ user, onLogout }: { user: User; onLogout: () => void }) {
+  const [state, setState] = useState<AppState>(emptyState);
+  const [coursesLoaded, setCoursesLoaded] = useState(false);
   const [route, setRoute] = useState(location.hash);
-  const [toast, setToast] = useState('');
+  const [toast, setToast] = useState<{ text: string; error: boolean } | null>(null);
   const [menu, setMenu] = useState(false);
   const menuContainer = useMenuDismiss(menu, () => setMenu(false));
   const [courseView, setCourseView] = useState<CourseListView>({ query: '', sort: 'recent', list: false });
-  const [dialog, setDialog] = useState<'help' | 'settings' | 'reset' | null>(null);
-  const [mode, setMode] = useState('normal');
-  const [panelWidths, setPanelWidths] = useState({ left: 266, right: 304 });
-  const [storageError, setStorageError] = useState(false);
-  const files = useRef(new Map<string, File>());
+  const [dialog, setDialog] = useState<'help' | 'logout' | 'password' | null>(null);
+  const [offline, setOffline] = useState(false);
+  const [reloadToken, setReloadToken] = useState(0);
+  const [panelWidths, setPanelWidths] = useState({ left: 240, right: 304 });
   const memory = useRef(new Map<string, WorkspaceMemory>());
-  const update = useCallback((fn: (s: DemoState) => DemoState) => setState(fn), []);
-  const notify = useCallback((text: string) => setToast(text), []);
+  const update = useCallback((fn: (s: AppState) => AppState) => setState(fn), []);
+  const notify = useCallback((text: string, tone?: 'error') => setToast({ text, error: tone === 'error' }), []);
 
   const refreshCourses = useCallback(async () => {
-    if (!user.isApi) return;
     try {
       const apiCourses = await api.listCourses();
-      const mapped: Course[] = apiCourses.map((c, i) => ({
+      const appearance = readCourseAppearance(user.email);
+      const mapped: Course[] = apiCourses.map(c => ({
         id: String(c.course_id),
         courseId: c.course_id,
         name: c.name,
         description: c.description || '',
-        color: courseColors[i % courseColors.length],
-        icon: 'book',
+        ...resolveAppearance(c.course_id, appearance[String(c.course_id)]),
         updatedAt: c.updated_at || c.created_at || new Date().toISOString(),
       }));
       setState(s => ({ ...s, courses: mapped }));
+
+      // Tải tài liệu + danh sách chat của mọi môn để thẻ môn học và thống kê hiện đúng số liệu
+      const details = await Promise.all(
+        mapped.map(course =>
+          Promise.all([api.listFiles(course.courseId), api.listChatSessions(course.courseId)])
+            .then(([files, sessions]) => ({ course, files, sessions }))
+            .catch(() => null),
+        ),
+      );
+      setState(s => {
+        let documents = s.documents;
+        let conversations = s.conversations;
+        for (const detail of details) {
+          if (!detail) continue;
+          const id = detail.course.id;
+          documents = [...documents.filter(d => d.courseId !== id), ...mapApiDocs(detail.files, id)];
+          // Giữ tin nhắn đã tải của các cuộc trò chuyện còn tồn tại
+          const loaded = new Map(conversations.filter(c => c.courseId === id).map(c => [c.id, c.messages]));
+          conversations = [
+            ...conversations.filter(c => c.courseId !== id),
+            ...mapApiSessions(detail.sessions, id).map(c => ({ ...c, messages: loaded.get(c.id) || [] })),
+          ];
+        }
+        return { ...s, documents, conversations };
+      });
     } catch (err) {
       console.warn('Failed to fetch courses from API', err);
+      if ((err as { status?: number }).status === 0) return; // đã có dải cảnh báo mất kết nối
+      notify(err instanceof Error ? `Không tải được danh sách môn học: ${err.message}` : 'Không tải được danh sách môn học.', 'error');
+    } finally {
+      setCoursesLoaded(true);
     }
-  }, [user.isApi]);
+  }, [user.email]);
 
-  // Load courses from backend if using real API
   useEffect(() => {
-    if (user.isApi) {
-      refreshCourses();
-    }
-  }, [user.isApi, refreshCourses]);
+    void refreshCourses();
+  }, [refreshCourses]);
 
+  // Chỉ cảnh báo khi mất kết nối thật (request không tới được máy chủ); tự kiểm tra lại cho tới khi có kết nối
+  useEffect(() => {
+    api.setConnectionHandler(online => setOffline(!online));
+    return () => api.setConnectionHandler(null);
+  }, []);
+
+  useEffect(() => {
+    if (!offline) return;
+    const timer = setInterval(async () => {
+      if (await api.checkHealth()) {
+        setOffline(false);
+        notify('Đã kết nối lại máy chủ.');
+        void refreshCourses();
+        setReloadToken(token => token + 1);
+      }
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [offline, notify, refreshCourses]);
+
+  async function retryConnection() {
+    if (await api.checkHealth()) {
+      setOffline(false);
+      notify('Đã kết nối lại máy chủ.');
+      void refreshCourses();
+      setReloadToken(token => token + 1);
+    }
+  }
+
+  // Chuyển trang theo hash, kèm hiệu ứng View Transition khi mở/đóng một môn học
   useEffect(() => {
     let previousRoute = location.hash;
     let listScrollY = window.scrollY;
@@ -135,35 +199,28 @@ function DemoApplication({ user, onLogout }: { user: DemoUser; onLogout: () => v
         transition = document.startViewTransition(render);
         transition.ready.catch(() => {});
         transition.finished.catch(() => {});
-      } catch { render(); }
+      } catch {
+        render();
+      }
     };
     window.addEventListener('hashchange', change);
-    return () => { window.removeEventListener('hashchange', change); transition?.skipTransition(); };
+    return () => {
+      window.removeEventListener('hashchange', change);
+      transition?.skipTransition();
+    };
   }, []);
 
-  useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(''), 6500); return () => clearTimeout(timer); }, [toast]);
-
   useEffect(() => {
-    if (user.isApi) return; // For API users, backend manages persistence
-    try {
-      localStorage.setItem(storageKey, JSON.stringify({ ...state, documents: state.documents.filter(doc => !doc.local) }));
-      setStorageError(false);
-    } catch {
-      setStorageError(true);
-    }
-  }, [state, storageKey, user.isApi]);
-
-  useEffect(() => {
-    if (user.isApi) return;
-    const timer = setInterval(() => setState(s => s.documents.some(d => d.status === 'processing' && (d.readyAt || Infinity) <= Date.now()) ? { ...s, documents: s.documents.map(d => d.status === 'processing' && (d.readyAt || Infinity) <= Date.now() ? { ...d, status: 'ready' } : d) } : s), 500);
-    return () => clearInterval(timer);
-  }, [user.isApi]);
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), 6500);
+    return () => clearTimeout(timer);
+  }, [toast]);
 
   let courseId = '';
   try {
     courseId = decodeURIComponent(route.match(/^#\/courses\/(.+)$/)?.[1] || '');
   } catch {
-    /* Invalid route is rendered as an unavailable course. */
+    /* Đường dẫn không hợp lệ sẽ hiện "Không tìm thấy môn học". */
   }
   const course = state.courses.find(c => c.id === courseId);
 
@@ -173,10 +230,6 @@ function DemoApplication({ user, onLogout }: { user: DemoUser; onLogout: () => v
 
   const accountControls = (
     <div className="header-right">
-      <button className="demo-badge" onClick={() => setDialog('settings')} title="Thiết lập kịch bản kết nối">
-        <span className="status-dot" style={{ background: user.isApi ? '#438a4d' : undefined }} />
-        {user.isApi ? 'Backend: Đã kết nối' : mode === 'normal' ? 'Chế độ demo' : mode === 'slow' ? 'Demo phản hồi chậm' : 'Demo trạng thái lỗi'}
-      </button>
       <div className="user-menu-wrap" ref={menuContainer}>
         <button className="user-trigger" aria-label={`Tài khoản ${user.name}`} aria-expanded={menu} onClick={() => setMenu(!menu)}>
           <span className="user-avatar">{user.name.charAt(0).toUpperCase()}</span>
@@ -187,18 +240,34 @@ function DemoApplication({ user, onLogout }: { user: DemoUser; onLogout: () => v
           <div className="dropdown user-dropdown">
             <div className="user-dropdown-info">
               <strong>{user.name}</strong>
-              <small>{user.email}</small>
-              {user.isApi && <small style={{ color: '#438a4d', fontWeight: 600 }}>Tài khoản Backend ID: {user.id}</small>}
+              <small title={user.email}>{user.email}</small>
             </div>
-            <button onClick={() => { setDialog('settings'); setMenu(false); }}>
-              <Settings2 size={16} /> Thiết lập kết nối
+            <button
+              className="compact-help"
+              onClick={() => {
+                menuContainer.current?.querySelector('button')?.focus();
+                setDialog('help');
+                setMenu(false);
+              }}
+            >
+              <HelpCircle size={16} /> Hướng dẫn
             </button>
-            {!user.isApi && (
-              <button onClick={() => { setDialog('reset'); setMenu(false); }}>
-                <RotateCcw size={16} /> Đặt lại dữ liệu demo
-              </button>
-            )}
-            <button onClick={() => { setMenu(false); files.current.clear(); memory.current.clear(); onLogout(); }}>
+            <button
+              onClick={() => {
+                menuContainer.current?.querySelector('button')?.focus();
+                setMenu(false);
+                setDialog('password');
+              }}
+            >
+              <KeyRound size={16} /> Đổi mật khẩu
+            </button>
+            <button
+              onClick={() => {
+                menuContainer.current?.querySelector('button')?.focus();
+                setMenu(false);
+                setDialog('logout');
+              }}
+            >
               <LogOut size={16} /> Đăng xuất
             </button>
           </div>
@@ -214,7 +283,7 @@ function DemoApplication({ user, onLogout }: { user: DemoUser; onLogout: () => v
           <Brand small />
         </button>
         <nav className="main-nav" aria-label="Điều hướng chính">
-          <button className="nav-active" onClick={() => navigate()}>
+          <button className={!courseId ? 'nav-active' : ''} aria-current={!courseId ? 'page' : undefined} onClick={() => navigate()}>
             <BookOpen size={15} /> Môn học
           </button>
           <button onClick={() => setDialog('help')}>Hướng dẫn</button>
@@ -222,22 +291,30 @@ function DemoApplication({ user, onLogout }: { user: DemoUser; onLogout: () => v
         {accountControls}
       </header>
 
-      {storageError && <div className="storage-warning" role="alert">Không lưu được dữ liệu demo trên máy. Các thay đổi vẫn dùng được trong phiên này.</div>}
+      {offline && (
+        <div className="connection-banner" role="alert">
+          <WifiOff size={17} />
+          <span>Mất kết nối máy chủ. Đang tự thử kết nối lại…</span>
+          <button className="text-button" onClick={() => void retryConnection()}>Thử lại ngay</button>
+        </div>
+      )}
 
-      {course ? (
+      {!coursesLoaded ? (
+        <main className="empty-state">
+          <p className="muted">Đang tải môn học từ máy chủ…</p>
+        </main>
+      ) : course ? (
         <CourseWorkspacePage
-          panelWidths={panelWidths}
-          onResize={(side, width) => setPanelWidths(previous => ({ ...previous, [side]: width }))}
-          key={course.id}
+          key={`${course.id}:${reloadToken}`}
+          userName={user.name}
           course={course}
           state={state}
           update={update}
           onBack={() => navigate()}
           notify={notify}
-          files={files.current}
           memory={memory.current}
-          mode={mode}
-          user={user}
+          panelWidths={panelWidths}
+          onResize={(side, width) => setPanelWidths(previous => ({ ...previous, [side]: width }))}
         />
       ) : courseId ? (
         <main className="empty-state unavailable-course">
@@ -261,16 +338,16 @@ function DemoApplication({ user, onLogout }: { user: DemoUser; onLogout: () => v
 
       {!courseId && (
         <footer className="app-footer">
-          <span>RAG Course <span className="footer-dot">·</span> Học từ nguồn. Hiểu đến gốc.</span>
-          <span>{user.isApi ? 'Dữ liệu được đồng bộ hóa với máy chủ RAG Backend.' : 'Dữ liệu demo được lưu trên thiết bị này.'}</span>
+          <span>RAG Course</span>
+          <span>Dữ liệu được lưu trên máy chủ RAG Course.</span>
         </footer>
       )}
 
       {toast && (
-        <div className="toast" role="status">
-          <CheckCircle2 size={19} />
-          <span>{toast}</span>
-          <button className="icon-button" aria-label="Đóng thông báo" onClick={() => setToast('')}><X size={16} /></button>
+        <div className={`toast ${toast.error ? 'toast-error' : ''}`} role={toast.error ? 'alert' : 'status'}>
+          {toast.error ? <CircleAlert size={19} /> : <CheckCircle2 size={19} />}
+          <span>{toast.text}</span>
+          <button className="icon-button" aria-label="Đóng thông báo" onClick={() => setToast(null)}><X size={16} /></button>
         </div>
       )}
 
@@ -278,46 +355,40 @@ function DemoApplication({ user, onLogout }: { user: DemoUser; onLogout: () => v
         <Modal title="Một không gian, ba bước khám phá" onClose={() => setDialog(null)}>
           <div className="help-steps">
             <div><span>01</span><section><h3>Chọn hoặc tạo môn học</h3><p>Mỗi môn giữ riêng nguồn tài liệu và lịch sử trò chuyện.</p></section></div>
-            <div><span>02</span><section><h3>Tải lên và Index tài liệu</h3><p>Tài liệu được phân tích và lập chỉ mục bằng ChromaDB & BM25.</p></section></div>
-            <div><span>03</span><section><h3>Hỏi đáp và đối chiếu trích dẫn</h3><p>AI Gemini trả lời dựa trên nội dung tài liệu và trích dẫn trang nguồn.</p></section></div>
-          </div>
-          <p className="demo-modal-note">
-            {user.isApi
-              ? 'Đang kết nối Backend: Tất cả thao tác (tạo môn, upload, hỏi đáp RAG, lịch sử chat) đều chạy thực tế trên server.'
-              : 'Chế độ demo offline: Không kết nối máy chủ.'}
-          </p>
-        </Modal>
-      )}
-
-      {dialog === 'settings' && (
-        <Modal title="Thiết lập kết nối" onClose={() => setDialog(null)}>
-          <p className="muted">Trạng thái kết nối hiện tại.</p>
-          <div className="demo-mode-options">
-            <label style={{ cursor: 'default' }}>
-              <span>
-                <strong>{user.isApi ? 'Đang dùng Backend API' : 'Đang dùng Chế độ Demo Offline'}</strong>
-                <small>{user.isApi ? `Tài khoản: ${user.name} (${user.email})` : 'Dữ liệu mẫu trên trình duyệt'}</small>
-              </span>
-            </label>
-            {!user.isApi && [['normal', 'Bình thường', 'Phản hồi mẫu và trạng thái xử lý nhanh.'], ['slow', 'Phản hồi chậm', 'Quan sát trạng thái đang tải và khóa gửi trùng.'], ['error', 'Mô phỏng lỗi', 'Tài liệu mới và phản hồi chat báo thất bại.']].map(([value, title, description]) => (
-              <label key={value}>
-                <input type="radio" name="demo-mode" value={value} checked={mode === value} onChange={() => setMode(value)} />
-                <span><strong>{title}</strong><small>{description}</small></span>
-              </label>
-            ))}
+            <div><span>02</span><section><h3>Tải lên tài liệu</h3><p>Tải lên PDF, DOCX, TXT hoặc MD. Hệ thống đọc và chuẩn bị tài liệu để tìm đúng đoạn khi bạn hỏi; tệp lớn có thể mất vài phút.</p></section></div>
+            <div><span>03</span><section><h3>Hỏi đáp và đối chiếu nguồn</h3><p>AI Gemini trả lời dựa trên nội dung các tài liệu bạn chọn và ghi rõ nguồn.</p></section></div>
           </div>
           <div className="modal-actions">
-            <button className="button button-primary" onClick={() => setDialog(null)}>Đóng</button>
+            <button className="button button-primary" onClick={() => setDialog(null)}>Đã hiểu</button>
           </div>
         </Modal>
       )}
 
-      {dialog === 'reset' && (
-        <Modal title="Đặt lại dữ liệu demo?" onClose={() => setDialog(null)}>
-          <p>Các môn và cuộc trò chuyện mẫu sẽ trở về ban đầu. Môn bạn tạo và lịch sử demo hiện tại sẽ bị xóa.</p>
+      {dialog === 'password' && (
+        <ChangePasswordDialog
+          email={user.email}
+          onClose={() => setDialog(null)}
+          onRelogin={() => {
+            memory.current.clear();
+            onLogout();
+          }}
+        />
+      )}
+
+      {dialog === 'logout' && (
+        <Modal title="Đăng xuất?" onClose={() => setDialog(null)}>
+          <p>Môn học, tài liệu và lịch sử trò chuyện vẫn được lưu trên máy chủ. Bản nháp câu hỏi đang soạn sẽ bị mất.</p>
           <div className="modal-actions">
             <button className="button button-secondary" onClick={() => setDialog(null)}>Hủy</button>
-            <button className="button button-danger" onClick={() => { setState(createSeedState()); files.current.clear(); memory.current.clear(); navigate(); setDialog(null); notify('Đã khôi phục bộ dữ liệu demo ban đầu.'); }}>Đặt lại demo</button>
+            <button
+              className="button button-primary"
+              onClick={() => {
+                memory.current.clear();
+                onLogout();
+              }}
+            >
+              Đăng xuất
+            </button>
           </div>
         </Modal>
       )}
