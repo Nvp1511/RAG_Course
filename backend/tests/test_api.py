@@ -242,6 +242,108 @@ class TestAuthValidation:
         assert res.status_code == 401
 
 
+class TestPasswordReset:
+    """Kiểm tra luồng quên và đặt lại mật khẩu."""
+
+    def test_forgot_password_does_not_reveal_unknown_email(self, client):
+        res = client.post(
+            "/api/auth/forgot-password",
+            json={"email": "unknown-reset@example.com"},
+        )
+        assert res.status_code == 200
+        assert "Nếu email tồn tại" in res.json()["message"]
+
+    def test_reset_password_changes_password_and_invalidates_old_token(self, client):
+        _register_and_verify(
+            client,
+            "reset_user",
+            "reset@example.com",
+            "OldPassword123",
+        )
+        old_token = _login(client, "reset_user", "OldPassword123")
+
+        with patch("app.api.auth.send_password_reset_email"):
+            forgot_res = client.post(
+                "/api/auth/forgot-password",
+                json={"email": "reset@example.com"},
+            )
+        assert forgot_res.status_code == 200
+
+        with TestingSessionLocal() as db:
+            row = db.execute(
+                text("SELECT password_reset_code FROM users WHERE email = :email"),
+                {"email": "reset@example.com"},
+            ).fetchone()
+        assert row is not None and row[0] is not None
+
+        reset_res = client.post(
+            "/api/auth/reset-password",
+            json={
+                "email": "reset@example.com",
+                "otp_code": row[0],
+                "new_password": "NewPassword123",
+            },
+        )
+        assert reset_res.status_code == 200
+
+        old_login = client.post(
+            "/api/auth/login",
+            json={
+                "username_or_email": "reset_user",
+                "password": "OldPassword123",
+            },
+        )
+        assert old_login.status_code == 401
+        new_login = client.post(
+            "/api/auth/login",
+            json={
+                "username_or_email": "reset_user",
+                "password": "NewPassword123",
+            },
+        )
+        assert new_login.status_code == 200
+
+        old_me = client.get(
+            "/api/auth/me",
+            headers={"Authorization": f"Bearer {old_token}"},
+        )
+        assert old_me.status_code == 401
+
+        reused_res = client.post(
+            "/api/auth/reset-password",
+            json={
+                "email": "reset@example.com",
+                "otp_code": row[0],
+                "new_password": "AnotherPassword123",
+            },
+        )
+        assert reused_res.status_code == 400
+
+    def test_reset_password_rejects_wrong_code(self, client):
+        _register_and_verify(
+            client,
+            "reset_wrong_code",
+            "reset-wrong@example.com",
+            "Password123",
+        )
+        with patch("app.api.auth.send_password_reset_email"):
+            client.post(
+                "/api/auth/forgot-password",
+                json={"email": "reset-wrong@example.com"},
+            )
+
+        res = client.post(
+            "/api/auth/reset-password",
+            json={
+                "email": "reset-wrong@example.com",
+                "otp_code": "000000",
+                "new_password": "NewPassword123",
+            },
+        )
+        assert res.status_code == 400
+        assert "không hợp lệ" in res.json()["detail"]
+
+
 class TestCourseLifecycle:
     """Kiểm tra toàn bộ vòng đời course sau khi auth thành công."""
 
@@ -339,3 +441,183 @@ class TestDocumentSecurity:
         )
         assert res.status_code == 400
         assert res.json()["detail"] == "Unsupported file type"
+
+
+class TestAuthMe:
+    """Kiểm tra endpoint GET /api/auth/me."""
+
+    def test_get_me_returns_profile(self, client):
+        _register_and_verify(client, "me_user", "me@example.com", "Password123")
+        token = _login(client, "me_user", "Password123")
+        res = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+        assert res.status_code == 200
+        data = res.json()
+        assert data["username"] == "me_user"
+        assert data["email"] == "me@example.com"
+        assert data["is_verified"] is True
+
+    def test_get_me_unauthorized(self, client):
+        res = client.get("/api/auth/me")
+        assert res.status_code == 401
+
+
+class TestQAFlow:
+    """Kiểm tra luồng hỏi đáp RAG."""
+
+    def test_ask_requires_auth(self, client):
+        res = client.post("/api/courses/1/ask", json={"question": "Test question?"})
+        assert res.status_code == 401
+
+    def test_ask_other_user_course_returns_404(self, client):
+        _register_and_verify(client, "qa_owner", "qa_owner@example.com", "Password123")
+        token_owner = _login(client, "qa_owner", "Password123")
+        course_res = client.post(
+            "/api/courses",
+            json={"name": "QA Course", "description": "Private QA"},
+            headers={"Authorization": f"Bearer {token_owner}"},
+        )
+        course_id = course_res.json()["course_id"]
+
+        _register_and_verify(client, "qa_guest", "qa_guest@example.com", "Password123")
+        token_guest = _login(client, "qa_guest", "Password123")
+
+        res = client.post(
+            f"/api/courses/{course_id}/ask",
+            json={"question": "Can I access this?"},
+            headers={"Authorization": f"Bearer {token_guest}"},
+        )
+        assert res.status_code == 404
+
+    def test_index_and_ask_mocked(self, client):
+        _register_and_verify(client, "qa_tester", "qa_tester@example.com", "Password123")
+        token = _login(client, "qa_tester", "Password123")
+        headers = {"Authorization": f"Bearer {token}"}
+
+        course_res = client.post(
+            "/api/courses",
+            json={"name": "FastAPI Course", "description": "Learn FastAPI"},
+            headers=headers,
+        )
+        course_id = course_res.json()["course_id"]
+
+        with patch("app.api.qa.CourseRAG") as MockRAG:
+            instance = MockRAG.return_value
+            instance.index_course.return_value = {
+                "course_id": course_id,
+                "total_documents": 1,
+                "total_chunks": 5,
+                "message": "Index tài liệu khóa học thành công.",
+            }
+            instance.ask.return_value = {
+                "question": "FastAPI là gì?",
+                "answer": "FastAPI là một web framework hiệu năng cao.",
+            }
+
+            # Test index
+            index_res = client.post(f"/api/courses/{course_id}/index", headers=headers)
+            assert index_res.status_code == 200
+            assert index_res.json()["total_chunks"] == 5
+
+            # Test ask
+            ask_res = client.post(
+                f"/api/courses/{course_id}/ask",
+                json={"question": "FastAPI là gì?", "top_k": 3},
+                headers=headers,
+            )
+            assert ask_res.status_code == 200
+            assert "FastAPI là một web framework" in ask_res.json()["answer"]
+            assert "sources" not in ask_res.json()
+
+
+class TestChatHistory:
+    """Kiểm tra lưu và phân quyền lịch sử chat."""
+
+    def test_chat_lifecycle_persists_messages(self, client):
+        _register_and_verify(client, "chat_user", "chat@example.com", "Password123")
+        token = _login(client, "chat_user", "Password123")
+        headers = {"Authorization": f"Bearer {token}"}
+
+        course_res = client.post(
+            "/api/courses",
+            json={"name": "Chat Course", "description": "Chat history"},
+            headers=headers,
+        )
+        course_id = course_res.json()["course_id"]
+
+        create_res = client.post(
+            f"/api/courses/{course_id}/chats",
+            json={"title": "Ôn tập FastAPI"},
+            headers=headers,
+        )
+        assert create_res.status_code == 201
+        chat_id = create_res.json()["id"]
+        assert create_res.json()["title"] == "Ôn tập FastAPI"
+
+        with patch("app.api.chat.CourseRAG") as MockRAG:
+            MockRAG.return_value.ask.return_value = {
+                "question": "FastAPI là gì?",
+                "answer": "FastAPI là một web framework cho Python.",
+            }
+            message_res = client.post(
+                f"/api/courses/{course_id}/chats/{chat_id}/messages",
+                json={"question": "FastAPI là gì?"},
+                headers=headers,
+            )
+
+        assert message_res.status_code == 200
+        data = message_res.json()
+        assert data["user_message"]["role"] == "user"
+        assert data["assistant_message"]["role"] == "assistant"
+        assert "web framework" in data["assistant_message"]["content"]
+
+        history_res = client.get(
+            f"/api/courses/{course_id}/chats/{chat_id}/messages",
+            headers=headers,
+        )
+        assert history_res.status_code == 200
+        assert [message["role"] for message in history_res.json()] == [
+            "user",
+            "assistant",
+        ]
+
+        chats_res = client.get(
+            f"/api/courses/{course_id}/chats",
+            headers=headers,
+        )
+        assert chats_res.status_code == 200
+        assert any(chat["id"] == chat_id for chat in chats_res.json())
+
+        delete_res = client.delete(
+            f"/api/courses/{course_id}/chats/{chat_id}",
+            headers=headers,
+        )
+        assert delete_res.status_code == 200
+        assert client.get(
+            f"/api/courses/{course_id}/chats/{chat_id}/messages",
+            headers=headers,
+        ).status_code == 404
+
+    def test_user_cannot_access_another_users_chat(self, client):
+        _register_and_verify(client, "chat_owner", "chat_owner@example.com", "Password123")
+        owner_token = _login(client, "chat_owner", "Password123")
+        owner_headers = {"Authorization": f"Bearer {owner_token}"}
+        course_id = client.post(
+            "/api/courses",
+            json={"name": "Private Chat Course", "description": ""},
+            headers=owner_headers,
+        ).json()["course_id"]
+        chat_id = client.post(
+            f"/api/courses/{course_id}/chats",
+            json={},
+            headers=owner_headers,
+        ).json()["id"]
+
+        _register_and_verify(client, "chat_attacker", "chat_attacker@example.com", "Password123")
+        attacker_token = _login(client, "chat_attacker", "Password123")
+        attacker_headers = {"Authorization": f"Bearer {attacker_token}"}
+
+        response = client.get(
+            f"/api/courses/{course_id}/chats/{chat_id}/messages",
+            headers=attacker_headers,
+        )
+        assert response.status_code == 404
