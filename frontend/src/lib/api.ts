@@ -8,7 +8,7 @@ function defaultApiBase(): string {
   if (configured) return configured;
   // App Electron đã đóng gói chạy ở app://local, không có proxy của Vite nên phải gọi thẳng backend
   if (typeof location !== 'undefined' && location.protocol === 'app:') return 'http://127.0.0.1:8000';
-  return '';
+  return 'https://api.doicanh.tech';
 }
 
 const API_BASE = defaultApiBase();
