@@ -148,3 +148,14 @@
 
 /* Cột nguồn: tên tệp vừa một dòng hơn, không lấn phần trạng thái */
 .source-name strong { line-height: 1.45; }
+
+/* ---- Lịch sử chat: menu "…" (ghim / đổi tên / xóa), dấu ghim, ô đổi tên ---- */
+.history-menu { position: relative; flex-shrink: 0; }
+.history-menu-button { width: 26px; height: 26px; color: var(--muted); opacity: 0; }
+.history-row:hover .history-menu-button, .history-row:focus-within .history-menu-button,
+.history-menu-button[aria-expanded="true"] { opacity: 1; }
+.history-menu .dropdown { right: 0; top: calc(100% + 4px); min-width: 170px; z-index: 20; }
+.history-pin-mark { display: inline-block; vertical-align: -1px; margin-right: 6px; color: var(--primary); }
+.history-rename { flex: 1; min-width: 0; margin: 2px 0; padding: 7px 9px !important; font-size: 13px; border-radius: var(--radius-sm) !important; }
+@media (hover: none) { .history-menu-button { opacity: 1; } }
+.history-menu .dropdown.open-up { top: auto; bottom: calc(100% + 4px); }

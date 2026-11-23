@@ -172,3 +172,107 @@ export function friendlyIndexMessage(message: string) {
   if (/^lỗi khi index/i.test(message)) return 'Máy chủ gặp lỗi khi chuẩn bị tài liệu. Vui lòng thử lại sau.';
   return message.replace(/\bindex\b/gi, 'chuẩn bị');
 }
+
+// ---------------------------------------------------------------- Lưu tùy chọn trên thiết bị (theo tài khoản)
+
+function readLocal<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeLocal(key: string, value: unknown) {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* Không lưu được (bộ nhớ đầy / bị chặn): tùy chọn chỉ có tác dụng trong phiên này. */
+  }
+}
+
+// ---------------------------------------------------------------- Ghim & đổi tên cuộc trò chuyện
+
+/** Ghim chỉ lưu trên thiết bị (backend chưa có chỗ lưu). */
+export function readPinnedChats(email: string): Set<string> {
+  const ids = readLocal<unknown>(`rag-course-pinned-chats:${email}`, []);
+  return new Set(Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : []);
+}
+
+export function savePinnedChats(email: string, ids: Set<string>) {
+  writeLocal(`rag-course-pinned-chats:${email}`, [...ids]);
+}
+
+/** Tên đặt trên thiết bị, dùng khi máy chủ chưa hỗ trợ đổi tên cuộc trò chuyện. */
+export function readChatTitles(email: string): Record<string, string> {
+  const titles = readLocal<unknown>(`rag-course-chat-titles:${email}`, {});
+  return titles && typeof titles === 'object' ? (titles as Record<string, string>) : {};
+}
+
+export function saveChatTitles(email: string, titles: Record<string, string>) {
+  writeLocal(`rag-course-chat-titles:${email}`, titles);
+}
+
+export const MAX_CHAT_TITLE = 200;
+
+export function validateChatTitle(title: string) {
+  const value = title.trim();
+  if (!value) return 'Tên cuộc trò chuyện không được để trống.';
+  if (value.length > MAX_CHAT_TITLE) return `Tên cuộc trò chuyện tối đa ${MAX_CHAT_TITLE} ký tự.`;
+  return '';
+}
+
+// ---------------------------------------------------------------- Cài đặt AI (key Gemini riêng của người dùng)
+
+export interface AiSettings {
+  apiKey: string;
+  /** Model trả lời; rỗng = mặc định của hệ thống */
+  model: string;
+}
+
+export interface AiModelOption {
+  id: string;
+  label: string;
+}
+
+export function readAiSettings(email: string): AiSettings | null {
+  const value = readLocal<Partial<AiSettings> | null>(`rag-course-ai:${email}`, null);
+  if (!value || typeof value.apiKey !== 'string' || !value.apiKey) return null;
+  return { apiKey: value.apiKey, model: typeof value.model === 'string' ? value.model : '' };
+}
+
+export function saveAiSettings(email: string, settings: AiSettings | null) {
+  writeLocal(`rag-course-ai:${email}`, settings);
+}
+
+/** Key Gemini có dạng "AIza…" (39 ký tự, không khoảng trắng). */
+export function validateGeminiKey(key: string) {
+  const value = key.trim();
+  if (!value) return 'Vui lòng nhập API key.';
+  if (/\s/.test(value)) return 'API key không được có khoảng trắng.';
+  if (!/^AIza[0-9A-Za-z_-]{30,}$/.test(value)) return 'API key Gemini không đúng định dạng (thường bắt đầu bằng "AIza").';
+  return '';
+}
+
+/** Che key khi hiển thị: AIza…7xQk */
+export function maskApiKey(key: string) {
+  return key.length > 10 ? `${key.slice(0, 4)}…${key.slice(-4)}` : '••••';
+}
+
+/** Từ danh sách model Google trả về, chỉ giữ model Gemini trả lời được câu hỏi (generateContent). */
+export function pickAnswerModels(raw: unknown): AiModelOption[] {
+  const models = (raw as { models?: unknown })?.models;
+  if (!Array.isArray(models)) return [];
+  const options: AiModelOption[] = [];
+  for (const model of models) {
+    const m = model as { name?: unknown; displayName?: unknown; supportedGenerationMethods?: unknown };
+    if (typeof m.name !== 'string' || !m.name.includes('gemini')) continue;
+    if (!Array.isArray(m.supportedGenerationMethods) || !m.supportedGenerationMethods.includes('generateContent')) continue;
+    const id = m.name.replace(/^models\//, '');
+    if (/embedding|tts|image|audio|live/i.test(id)) continue;
+    options.push({ id, label: typeof m.displayName === 'string' && m.displayName ? m.displayName : id });
+  }
+  return options.sort((a, b) => a.label.localeCompare(b.label));
+}
