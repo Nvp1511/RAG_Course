@@ -10,6 +10,10 @@ import { CourseIcon } from './CoursesPage';
 import {
   MAX_FILES_PER_UPLOAD,
   friendlyIndexMessage,
+  readChatTitles,
+  readPinnedChats,
+  saveChatTitles,
+  savePinnedChats,
   validateFile,
   type AppState,
   type Citation,
@@ -27,6 +31,7 @@ const SUGGESTIONS = ['Giải thích các khái niệm chính', 'Tóm tắt nội
 
 export function CourseWorkspacePage({
   userName,
+  userEmail,
   course,
   state,
   update,
@@ -37,6 +42,7 @@ export function CourseWorkspacePage({
   onResize,
 }: {
   userName: string;
+  userEmail: string;
   course: Course;
   state: AppState;
   update: (fn: (s: AppState) => AppState) => void;
@@ -182,7 +188,12 @@ export function CourseWorkspacePage({
 
   const documents = state.documents.filter(doc => doc.courseId === course.id);
   const selectedDocuments = documents.filter(doc => selected.has(doc.id) && doc.status === 'ready');
+  // Ghim và tên đặt trên thiết bị (máy chủ chưa lưu được), theo từng tài khoản
+  const [pinnedIds, setPinnedIds] = useState(() => readPinnedChats(userEmail));
+  const [localTitles, setLocalTitles] = useState(() => readChatTitles(userEmail));
+
   const conversations = state.conversations
+    .map(c => (localTitles[c.id] ? { ...c, title: localTitles[c.id] } : c))
     .filter(c => c.courseId === course.id)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const active = conversations.find(c => c.id === conversationId);
@@ -355,6 +366,40 @@ export function CourseWorkspacePage({
     }
   }
 
+  function togglePin(conversation: Conversation) {
+    const next = new Set(pinnedIds);
+    if (next.has(conversation.id)) next.delete(conversation.id);
+    else next.add(conversation.id);
+    setPinnedIds(next);
+    savePinnedChats(userEmail, next);
+  }
+
+  function setLocalTitle(id: string, title: string | null) {
+    const next = { ...localTitles };
+    if (title) next[id] = title;
+    else delete next[id];
+    setLocalTitles(next);
+    saveChatTitles(userEmail, next);
+  }
+
+  /** Thử lưu tên trên máy chủ; máy chủ chưa hỗ trợ (404/405) thì lưu trên thiết bị */
+  async function renameConversation(conversation: Conversation, title: string) {
+    try {
+      const saved = await api.renameChatSession(courseIdNum, conversation.sessionId, title);
+      update(s => ({ ...s, conversations: s.conversations.map(c => (c.id === conversation.id ? { ...c, title: saved.title || title } : c)) }));
+      setLocalTitle(conversation.id, null);
+      notify('Đã đổi tên cuộc trò chuyện.');
+    } catch (err) {
+      const status = (err as { status?: number }).status;
+      if (status === 404 || status === 405) {
+        setLocalTitle(conversation.id, title);
+        notify('Đã đổi tên trên thiết bị này (máy chủ chưa hỗ trợ lưu tên cuộc trò chuyện).');
+      } else {
+        notify(err instanceof Error ? err.message : 'Không đổi được tên cuộc trò chuyện.', 'error');
+      }
+    }
+  }
+
   async function handleDeleteConversation() {
     if (!deletingConversation) return;
     const target = deletingConversation;
@@ -362,6 +407,14 @@ export function CourseWorkspacePage({
       await api.deleteChatSession(courseIdNum, target.sessionId);
       update(s => ({ ...s, conversations: s.conversations.filter(c => c.id !== target.id) }));
       if (conversationId === target.id) setConversationId(null);
+      // Dọn ghim và tên đặt trên thiết bị của cuộc trò chuyện đã xóa
+      if (pinnedIds.has(target.id)) {
+        const next = new Set(pinnedIds);
+        next.delete(target.id);
+        setPinnedIds(next);
+        savePinnedChats(userEmail, next);
+      }
+      if (localTitles[target.id]) setLocalTitle(target.id, null);
       notify('Đã xóa cuộc trò chuyện khỏi lịch sử.');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Không thể xóa cuộc trò chuyện.', 'error');
@@ -463,6 +516,9 @@ export function CourseWorkspacePage({
               if (window.innerWidth <= 850) closeHistory();
             }}
             onDelete={setDeletingConversation}
+            pinnedIds={pinnedIds}
+            onTogglePin={togglePin}
+            onRename={renameConversation}
           />
         ) : (
           <button ref={historyToggle} className="history-expand" aria-label="Mở lịch sử chat" onClick={openHistory}>

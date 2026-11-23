@@ -18,6 +18,12 @@ let unauthorizedHandler: (() => void) | null = null;
 // Được App đăng ký: báo khi mất / có lại kết nối tới máy chủ (dùng để hiện cảnh báo mất kết nối)
 let connectionHandler: ((online: boolean) => void) | null = null;
 
+// Key/model AI riêng của người dùng: chỉ gửi kèm các request có gọi AI
+let aiSettings: { apiKey: string; model: string } | null = null;
+const AI_ENDPOINT = /\/(index|ask)$|\/chats\/\d+\/messages$/;
+
+const GEMINI_MODELS_URL = 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000';
+
 const OFFLINE_MESSAGE = 'Không kết nối được máy chủ RAG Course. Vui lòng thử lại sau ít phút.';
 
 export interface ApiUser {
@@ -116,6 +122,10 @@ export const api = {
     connectionHandler = handler;
   },
 
+  setAiSettings(settings: { apiKey: string; model: string } | null) {
+    aiSettings = settings && settings.apiKey ? settings : null;
+  },
+
   // --- Auth Token Helpers ---
   getToken(): string | null {
     try {
@@ -162,6 +172,12 @@ export const api = {
 
     if (!headers.has('Content-Type') && !(options.body instanceof FormData)) {
       headers.set('Content-Type', 'application/json');
+    }
+
+    // Máy chủ hỗ trợ key riêng sẽ dùng key/model này thay cho key chung (máy chủ cũ bỏ qua các header này)
+    if (aiSettings && (options.method || 'GET').toUpperCase() === 'POST' && AI_ENDPOINT.test(endpoint)) {
+      headers.set('X-AI-Key', aiSettings.apiKey);
+      if (aiSettings.model) headers.set('X-AI-Model', aiSettings.model);
     }
 
     const url = `${API_BASE}${endpoint}`;
@@ -390,6 +406,36 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ question, top_k: topK, document_ids: documentIds }),
     });
+  },
+
+  /** Đổi tên cuộc trò chuyện. Máy chủ chưa hỗ trợ sẽ trả 404/405 (người gọi tự lưu tên trên thiết bị). */
+  async renameChatSession(courseId: number | string, chatId: number | string, title: string): Promise<ApiChatSession> {
+    return this.request<ApiChatSession>(`/api/courses/${courseId}/chats/${chatId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    });
+  },
+
+  /**
+   * Hỏi Google danh sách model mà key này dùng được (đồng thời kiểm tra key).
+   * Key gửi qua header, không đặt trên URL để không bị ghi vào nhật ký.
+   */
+  async listGeminiModels(apiKey: string): Promise<unknown> {
+    let res: Response;
+    try {
+      res = await fetch(GEMINI_MODELS_URL, { headers: { 'x-goog-api-key': apiKey.trim() } });
+    } catch {
+      throw new ApiError(0, 'Không kết nối được tới Google để kiểm tra key. Hãy kiểm tra mạng rồi thử lại.');
+    }
+    if (!res.ok) {
+      const message = res.status === 400 || res.status === 401 || res.status === 403
+        ? 'Key không hợp lệ, đã bị thu hồi hoặc chưa bật Gemini API.'
+        : res.status === 429
+          ? 'Key đang bị giới hạn tốc độ (quota). Vui lòng thử lại sau.'
+          : `Google trả lỗi ${res.status}.`;
+      throw new ApiError(res.status, message);
+    }
+    return res.json();
   },
 
   async deleteChatSession(courseId: number | string, chatId: number | string): Promise<{ message: string }> {

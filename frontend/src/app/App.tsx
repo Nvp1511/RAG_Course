@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { ChevronDown, LogOut, HelpCircle, BookOpen, X, CheckCircle2, CircleAlert, KeyRound, WifiOff } from 'lucide-react';
+import { ChevronDown, LogOut, HelpCircle, BookOpen, X, CheckCircle2, CircleAlert, KeyRound, WifiOff, Sparkles } from 'lucide-react';
 import { Brand } from '../components/Brand';
 import { Modal } from '../components/Modal';
 import { LoginPage } from '../features/auth/LoginPage';
 import { ChangePasswordDialog } from '../features/auth/ChangePasswordDialog';
+import { AiSettingsDialog } from '../features/settings/AiSettingsDialog';
 import { CoursesPage, type CourseListView } from '../features/courses/CoursesPage';
 import { useMenuDismiss } from '../components/use-menu-dismiss';
 import { CourseWorkspacePage, type WorkspaceMemory } from '../features/courses/CourseWorkspacePage';
-import { emptyState, readCourseAppearance, resolveAppearance, type AppState, type Course, type User } from '../lib/domain';
+import { emptyState, readAiSettings, readCourseAppearance, resolveAppearance, saveAiSettings, type AiSettings, type AppState, type Course, type User } from '../lib/domain';
 import { api } from '../lib/api';
 import { mapApiDocs, mapApiSessions } from '../lib/mappers';
 
@@ -75,6 +76,7 @@ export function App() {
       user={user}
       onLogout={() => {
         api.clearSession();
+        api.setAiSettings(null);
         location.hash = '/login';
         setUser(null);
       }}
@@ -90,7 +92,21 @@ function AppShell({ user, onLogout }: { user: User; onLogout: () => void }) {
   const [menu, setMenu] = useState(false);
   const menuContainer = useMenuDismiss(menu, () => setMenu(false));
   const [courseView, setCourseView] = useState<CourseListView>({ query: '', sort: 'recent', list: false });
-  const [dialog, setDialog] = useState<'help' | 'logout' | 'password' | null>(null);
+  const [dialog, setDialog] = useState<'help' | 'logout' | 'password' | 'ai' | null>(null);
+  // Key/model AI riêng: nạp khi mở app, gửi kèm các request có gọi AI
+  const [aiSettings, setAiSettingsState] = useState<AiSettings | null>(() => {
+    const saved = readAiSettings(user.email);
+    api.setAiSettings(saved);
+    return saved;
+  });
+
+  function updateAiSettings(next: AiSettings | null) {
+    saveAiSettings(user.email, next);
+    api.setAiSettings(next);
+    setAiSettingsState(next);
+    setDialog(null);
+    notify(next ? 'Đã lưu cài đặt AI.' : 'Đã xóa API key. Hệ thống dùng key chung.');
+  }
   const [offline, setOffline] = useState(false);
   const [reloadToken, setReloadToken] = useState(0);
   const [panelWidths, setPanelWidths] = useState({ left: 240, right: 304 });
@@ -265,6 +281,16 @@ function AppShell({ user, onLogout }: { user: User; onLogout: () => void }) {
               onClick={() => {
                 menuContainer.current?.querySelector('button')?.focus();
                 setMenu(false);
+                setDialog('ai');
+              }}
+            >
+              <Sparkles size={16} /> Cài đặt AI
+              {aiSettings && <span className="menu-badge">Key riêng</span>}
+            </button>
+            <button
+              onClick={() => {
+                menuContainer.current?.querySelector('button')?.focus();
+                setMenu(false);
                 setDialog('logout');
               }}
             >
@@ -307,6 +333,7 @@ function AppShell({ user, onLogout }: { user: User; onLogout: () => void }) {
         <CourseWorkspacePage
           key={`${course.id}:${reloadToken}`}
           userName={user.name}
+          userEmail={user.email}
           course={course}
           state={state}
           update={update}
@@ -362,6 +389,10 @@ function AppShell({ user, onLogout }: { user: User; onLogout: () => void }) {
             <button className="button button-primary" onClick={() => setDialog(null)}>Đã hiểu</button>
           </div>
         </Modal>
+      )}
+
+      {dialog === 'ai' && (
+        <AiSettingsDialog current={aiSettings} onSave={updateAiSettings} onClose={() => setDialog(null)} />
       )}
 
       {dialog === 'password' && (

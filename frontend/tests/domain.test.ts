@@ -65,3 +65,35 @@ test('index messages from the backend are shown in plain words', () => {
   assert.match(friendlyIndexMessage('Lỗi khi index tài liệu: Stream has ended unexpectedly'), /Máy chủ gặp lỗi/);
   assert.equal(friendlyIndexMessage('Khóa học chưa có tài liệu nào hoặc chưa có file hợp lệ.'), 'Khóa học chưa có tài liệu nào hoặc chưa có file hợp lệ.');
 });
+
+test('chat titles must not be empty or too long', () => {
+  assert.equal(domain.validateChatTitle('Ôn thi cuối kỳ'), '');
+  assert.ok(domain.validateChatTitle('   '));
+  assert.ok(domain.validateChatTitle('x'.repeat(domain.MAX_CHAT_TITLE + 1)));
+});
+
+test('gemini key format and masking', () => {
+  const key = 'AIza' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r';
+  assert.equal(domain.validateGeminiKey(key), '');
+  assert.ok(domain.validateGeminiKey(''));
+  assert.ok(domain.validateGeminiKey('sk-1234567890abcdefghijklmnopqrstuv'));
+  assert.ok(domain.validateGeminiKey('AIza short'));
+  assert.equal(domain.maskApiKey(key), 'AIza…Q7r'.replace('…Q7r', '…' + key.slice(-4)));
+});
+
+test('only Gemini models that can answer questions are offered', () => {
+  const raw = {
+    models: [
+      { name: 'models/gemini-3.5-flash', displayName: 'Gemini 3.5 Flash', supportedGenerationMethods: ['generateContent', 'countTokens'] },
+      { name: 'models/gemini-embedding-001', displayName: 'Gemini Embedding', supportedGenerationMethods: ['embedContent'] },
+      { name: 'models/gemini-3.5-flash-tts', displayName: 'Gemini TTS', supportedGenerationMethods: ['generateContent'] },
+      { name: 'models/imagen-4', displayName: 'Imagen 4', supportedGenerationMethods: ['predict'] },
+      { name: 'models/gemini-3.5-pro', displayName: 'Gemini 3.5 Pro', supportedGenerationMethods: ['generateContent'] },
+    ],
+  };
+  assert.deepEqual(domain.pickAnswerModels(raw), [
+    { id: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash' },
+    { id: 'gemini-3.5-pro', label: 'Gemini 3.5 Pro' },
+  ]);
+  assert.deepEqual(domain.pickAnswerModels(null), []);
+});
