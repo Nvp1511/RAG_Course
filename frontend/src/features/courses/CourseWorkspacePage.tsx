@@ -25,7 +25,7 @@ import {
 import { api, type ApiDocument } from '../../lib/api';
 import { mapApiDocs, mapApiSessions, parseCitations } from '../../lib/mappers';
 
-export interface WorkspaceMemory { draft: string; selected: string[]; conversationId: string | null }
+export interface WorkspaceMemory { draft: string; conversationId: string | null }
 
 const SUGGESTIONS = ['Giải thích các khái niệm chính', 'Tóm tắt nội dung tài liệu', 'Cho tôi một ví dụ dễ hiểu'];
 
@@ -54,7 +54,6 @@ export function CourseWorkspacePage({
 }) {
   const courseIdNum = course.courseId;
   const saved = memory.get(course.id);
-  const [selected, setSelected] = useState(new Set<string>(saved?.selected || []));
   const [draft, setDraft] = useState(saved?.draft || '');
   const [conversationId, setConversationId] = useState<string | null>(saved?.conversationId || null);
   const [citation, setCitation] = useState<Citation | null>(null);
@@ -124,10 +123,10 @@ export function CourseWorkspacePage({
   const indexAgain = useRef(false);
   // Cuộc trò chuyện vừa tạo trong send(): không tải tin nhắn từ server (sẽ ghi đè tin nhắn đang gửi)
   const freshSession = useRef<string | null>(null);
-  const currentUi = useRef<WorkspaceMemory>({ draft, selected: [...selected], conversationId });
-  currentUi.current = { draft, selected: [...selected], conversationId };
+  const currentUi = useRef<WorkspaceMemory>({ draft, conversationId });
+  currentUi.current = { draft, conversationId };
 
-  // Ghi nhớ nháp, nguồn đã chọn và cuộc trò chuyện khi rời khỏi môn học
+  // Ghi nhớ nháp và cuộc trò chuyện đang mở khi rời khỏi môn học
   useEffect(() => () => { memory.set(course.id, currentUi.current); }, [course.id, memory]);
 
   // Tải tài liệu và danh sách cuộc trò chuyện của môn học
@@ -136,7 +135,7 @@ export function CourseWorkspacePage({
 
     api.listFiles(courseIdNum)
       .then(apiDocs => {
-        if (active) applyApiDocs(apiDocs, !saved);
+        if (active) applyApiDocs(apiDocs);
       })
       .catch(err => console.warn('Backend listFiles error', err));
 
@@ -187,7 +186,8 @@ export function CourseWorkspacePage({
   }, [conversationId, courseIdNum]);
 
   const documents = state.documents.filter(doc => doc.courseId === course.id);
-  const selectedDocuments = documents.filter(doc => selected.has(doc.id) && doc.status === 'ready');
+  // Không còn chọn từng tài liệu: mọi tài liệu đã sẵn sàng đều được dùng khi hỏi
+  const readyDocuments = documents.filter(doc => doc.status === 'ready');
   // Ghim và tên đặt trên thiết bị (máy chủ chưa lưu được), theo từng tài khoản
   const [pinnedIds, setPinnedIds] = useState(() => readPinnedChats(userEmail));
   const [localTitles, setLocalTitles] = useState(() => readChatTitles(userEmail));
@@ -202,15 +202,12 @@ export function CourseWorkspacePage({
     update(s => ({ ...s, conversations: s.conversations.map(c => (c.id === id ? fn(c) : c)) }));
   }
 
-  /** selectAllReady: chọn mọi tài liệu sẵn sàng; nếu không thì giữ lựa chọn cũ (chỉ bỏ tài liệu không còn sẵn sàng) */
-  function applyApiDocs(apiDocs: ApiDocument[], selectAllReady = true) {
+  function applyApiDocs(apiDocs: ApiDocument[]) {
     const mapped = mapApiDocs(apiDocs, course.id);
-    const readyIds = mapped.filter(d => d.status === 'ready').map(d => d.id);
     update(s => ({
       ...s,
       documents: [...s.documents.filter(d => d.courseId !== course.id), ...mapped],
     }));
-    setSelected(prev => (selectAllReady ? new Set(readyIds) : new Set(readyIds.filter(id => prev.has(id)))));
   }
 
   async function reloadDocuments() {
@@ -291,7 +288,7 @@ export function CourseWorkspacePage({
   }
 
   async function send(question: string, retry = false) {
-    if (sending.current || !selectedDocuments.length || !question.trim()) return;
+    if (sending.current || !readyDocuments.length || !question.trim()) return;
     const last = active?.messages.at(-1);
     if (retry && last?.role !== 'user' && !last?.failed) return;
     sending.current = true;
@@ -328,7 +325,7 @@ export function CourseWorkspacePage({
         Number(currentChatId),
         question,
         4,
-        selectedDocuments.map(d => d.documentId),
+        readyDocuments.map(d => d.documentId),
       );
       const assistantText = res.assistant_message.content;
       const assistantMsg: Message = {
@@ -356,7 +353,6 @@ export function CourseWorkspacePage({
     try {
       await api.deleteFile(target.documentId);
       update(s => ({ ...s, documents: s.documents.filter(d => d.id !== target.id) }));
-      setSelected(prev => new Set([...prev].filter(id => id !== target.id)));
       if (citation?.documentId === target.id) setCitation(null);
       notify('Đã xóa tài liệu khỏi máy chủ.');
     } catch (err) {
@@ -538,7 +534,7 @@ export function CourseWorkspacePage({
           messages={active?.messages || []}
           draft={draft}
           setDraft={setDraft}
-          selectedCount={selectedDocuments.length}
+          readyCount={readyDocuments.length}
           pending={pending}
           onSend={send}
           onRetry={() => send(active?.messages.filter(message => message.role === 'user').at(-1)?.content || '', true)}
@@ -552,8 +548,6 @@ export function CourseWorkspacePage({
         {rightPanelVisible && (
           <SourceList
             documents={documents}
-            selected={new Set(selectedDocuments.map(d => d.id))}
-            onSelect={setSelected}
             onUpload={upload}
             onView={viewDocument}
             onDelete={setDeleting}

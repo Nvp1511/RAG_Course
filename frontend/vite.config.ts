@@ -11,7 +11,7 @@ export default defineConfig({
     watch: { ignored: ['**/work/**', '**/outputs/**'] },
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:8000',
+        target: 'https://api.doicanh.tech',
         changeOrigin: true,
       },
     },
