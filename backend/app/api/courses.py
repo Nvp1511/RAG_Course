@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.api.auth import get_current_user
 from app.database import get_db
+from app.models.chat import ChatSession
 from app.models.course import Course
 from app.models.document import Document
 from app.models.user import User
@@ -94,6 +95,13 @@ def delete_course(
             path = Path(document.filepath)
             if path.exists():
                 path.unlink()
+
+    # Xóa chat sessions (và cascade xóa chat messages) trước khi xóa course
+    chat_sessions = db.scalars(
+        select(ChatSession).where(ChatSession.course_id == course_id)
+    ).all()
+    for session in chat_sessions:
+        db.delete(session)
 
     db.delete(course)
     db.commit()
