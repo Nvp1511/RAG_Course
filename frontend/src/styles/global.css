@@ -1555,14 +1555,3 @@ form label textarea {
 /* Gợi ý dưới ô nhập */
 .field-hint { display: block; margin-top: 6px; font-size: 13px; font-weight: 400; color: var(--muted); line-height: 1.5; }
 
-/* ---- Cài đặt AI ---- */
-.ai-settings select { margin-top: 8px; width: 100%; padding: 11px 12px; border: 1px solid var(--border); border-radius: 10px; background: white; font-size: 15px; font-weight: 400; }
-.ai-settings select:disabled { color: var(--muted); background: var(--subtle); }
-.ai-provider { display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--subtle); font-size: 15px; }
-.ai-provider span { color: var(--muted); }
-.ai-key-row { display: flex; gap: 8px; align-items: flex-start; }
-.ai-key-row .password-input { flex: 1; min-width: 0; }
-.ai-key-row > .button { margin-top: 8px; min-height: 46px; white-space: nowrap; }
-.ai-check-ok { display: flex; align-items: center; gap: 6px; margin: -8px 0 0; font-size: 15px; color: #3b6234; }
-.ai-actions .danger-text { margin-right: auto; }
-.menu-badge { margin-left: auto; padding: 2px 8px; border-radius: 999px; background: #e9efe0; color: var(--primary); font-size: 13px; }
