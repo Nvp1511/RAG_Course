@@ -2,7 +2,7 @@
 
 Giao diện học tập tiếng Việt kết nối backend FastAPI: **đăng nhập → danh sách môn học → workspace: lịch sử chat (trái) / trò chuyện (giữa) / nguồn tài liệu & PDF (phải)**. Bố cục lấy cảm hứng từ NotebookLM, dùng nhận diện riêng; giao diện workspace lấy từ bản thiết kế 1.1.6 (`E:\dưan`), đã bỏ phần demo.
 
-Frontend **chỉ chạy với backend thật** (không còn chế độ demo/offline). Backend phải chạy ở `http://127.0.0.1:8000`.
+Frontend **chỉ chạy với backend thật** (không còn chế độ demo/offline). Mặc định gọi backend đã deploy `https://api.doicanh.tech` (cả web lẫn app đóng gói). Muốn dùng backend ở máy thì đặt `VITE_API_BASE_URL=http://127.0.0.1:8000` khi chạy `pnpm dev`.
 
 ## Chạy
 

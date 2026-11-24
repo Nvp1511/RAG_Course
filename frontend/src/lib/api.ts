@@ -6,8 +6,7 @@
 function defaultApiBase(): string {
   const configured = import.meta.env.VITE_API_BASE_URL;
   if (configured) return configured;
-  // App Electron đã đóng gói chạy ở app://local, không có proxy của Vite nên phải gọi thẳng backend
-  if (typeof location !== 'undefined' && location.protocol === 'app:') return 'http://127.0.0.1:8000';
+  // Web và app Electron đóng gói (app://local) đều gọi thẳng backend đã deploy; muốn đổi thì đặt VITE_API_BASE_URL khi build
   return 'https://api.doicanh.tech';
 }
 
