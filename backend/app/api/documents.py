@@ -29,16 +29,22 @@ router = APIRouter(prefix="/courses", tags=["documents"])
 UPLOAD_DIR = Path("uploads")
 MAX_FILE_SIZE = 40 * 1024 * 1024
 READ_CHUNK_SIZE = 1024 * 1024
-ALLOWED_EXTENSIONS = {".pdf", ".txt", ".md", ".doc", ".docx"}
+ALLOWED_EXTENSIONS = {
+    ".pdf", ".txt", ".md", ".doc", ".docx", ".pptx", ".xlsx", ".png", ".jpg", ".jpeg"
+}
 
 
 def _has_valid_file_signature(extension: str, content: bytes) -> bool:
     if extension == ".pdf":
         return content.startswith(b"%PDF-")
-    if extension in {".docx"}:
+    if extension in {".docx", ".pptx", ".xlsx"}:
         return content.startswith(b"PK")
     if extension == ".doc":
         return content.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    if extension == ".png":
+        return content.startswith(b"\x89PNG\r\n\x1a\n")
+    if extension in {".jpg", ".jpeg"}:
+        return content.startswith(b"\xff\xd8\xff")
     if extension in {".txt", ".md"}:
         if b"\x00" in content:
             return False
