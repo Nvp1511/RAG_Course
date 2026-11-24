@@ -27,7 +27,7 @@ from app.storage import (
 router = APIRouter(prefix="/courses", tags=["documents"])
 
 UPLOAD_DIR = Path("uploads")
-MAX_FILE_SIZE = 40 * 1024 * 1024
+MAX_FILE_SIZE = 10 * 1024 * 1024
 READ_CHUNK_SIZE = 1024 * 1024
 ALLOWED_EXTENSIONS = {
     ".pdf", ".txt", ".md", ".doc", ".docx", ".pptx", ".xlsx", ".png", ".jpg", ".jpeg"
@@ -90,7 +90,7 @@ def upload_file(
         if len(content) > MAX_FILE_SIZE:
             raise HTTPException(
                 status_code=413,
-                detail="File quá lớn. Dung lượng tối đa là 40 MB",
+                detail="File quá lớn. Dung lượng tối đa là 10 MB",
             )
 
     content = bytes(content)

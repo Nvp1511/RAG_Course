@@ -67,7 +67,7 @@ export const emptyState: AppState = { courses: [], documents: [], conversations:
 // ---------------------------------------------------------------- Kiểm tra dữ liệu nhập
 
 /** Khớp với giới hạn của backend (POST /api/courses/{id}/files) */
-export const MAX_FILE_MB = 40;
+export const MAX_FILE_MB = 10;
 export const MAX_FILES_PER_UPLOAD = 10;
 export const ACCEPTED_FILE_TYPES = '.pdf,.docx,.txt,.md,.pptx,.xlsx,.png,.jpg,.jpeg';
 export const ACCEPTED_FILE_LABEL = 'PDF, DOCX, PPTX, XLSX, TXT, MD, PNG, JPG';
