@@ -30,10 +30,20 @@ def ask_question(
     # 1. Kiểm tra quyền sở hữu khóa học
     get_owned_course(course_id, current_user.id, db)
 
-    # 2. Thực hiện truy vấn RAG
+    # 2. Chuẩn bị lịch sử trò chuyện nếu có
+    history = None
+    if data.chat_history:
+        history = [item.model_dump() for item in data.chat_history]
+
+    # 3. Thực hiện truy vấn RAG
     rag = CourseRAG()
     try:
-        result = rag.ask(course_id=course_id, question=data.question, top_k=data.top_k)
+        result = rag.ask(
+            course_id=course_id,
+            question=data.question,
+            chat_history=history,
+            top_k=data.top_k,
+        )
         return result
     except RuntimeError as err:
         logger.error("Lỗi cấu hình RAG: %s", err)

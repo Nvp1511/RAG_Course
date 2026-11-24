@@ -121,6 +121,18 @@ def send_chat_message(
 ):
     chat = get_owned_chat(chat_id, course_id, current_user.id, db)
 
+    # Lấy lịch sử hội thoại gần nhất trước câu hỏi này (tối đa 6 tin nhắn gần nhất)
+    recent_messages = db.scalars(
+        select(ChatMessage)
+        .where(ChatMessage.session_id == chat.id)
+        .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+        .limit(6)
+    ).all()
+    chat_history = [
+        {"role": msg.role, "content": msg.content}
+        for msg in reversed(recent_messages)
+    ]
+
     user_message = ChatMessage(
         session_id=chat.id,
         role="user",
@@ -134,6 +146,7 @@ def send_chat_message(
         result = CourseRAG().ask(
             course_id=course_id,
             question=data.question,
+            chat_history=chat_history,
             top_k=data.top_k,
         )
         answer = result.get("answer")
@@ -157,6 +170,9 @@ def send_chat_message(
         role="assistant",
         content=answer,
     )
+    if chat.title == "Cuộc trò chuyện mới":
+        clean_title = data.question.strip().replace("\n", " ")
+        chat.title = clean_title[:40] + ("..." if len(clean_title) > 40 else "")
     chat.updated_at = datetime.now(timezone.utc)
     db.add(assistant_message)
     db.commit()

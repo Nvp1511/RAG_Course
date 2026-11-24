@@ -1,7 +1,8 @@
+import logging
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
-import os
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -16,6 +17,8 @@ from app.rag.splitter import Splitter
 from app.rag.vectorstores import ChromaVectorStore
 from app.models.document import Document
 from app.storage import download_from_r2, is_r2_configured
+
+logger = logging.getLogger(__name__)
 
 # Kiểm tra nếu có LocalEmbedder
 try:
@@ -168,11 +171,76 @@ class CourseRAG:
             "message": "Index tài liệu khóa học thành công.",
         }
 
-    def ask(self, course_id: int, question: str, top_k: int = 4) -> dict[str, Any]:
+    def reformulate_query(
+        self, question: str, chat_history: list[Any] | None = None
+    ) -> str:
+        """
+        Dựa vào lịch sử hội thoại gần nhất, chuyển câu hỏi có thể chứa đại từ (nó, cái này...)
+        thành câu hỏi độc lập (standalone query) để tìm kiếm chính xác trong vector store & BM25.
+        """
+        if not chat_history:
+            return question
+
+        history_lines = []
+        for msg in chat_history[-6:]:
+            if isinstance(msg, dict):
+                role_val = msg.get("role", "user")
+                content_val = msg.get("content", "")
+            else:
+                role_val = getattr(msg, "role", "user")
+                content_val = getattr(msg, "content", "")
+
+            content_val = (content_val or "").strip()
+            if not content_val:
+                continue
+            role_label = "Học viên" if role_val == "user" else "Trợ lý"
+            if role_label == "Trợ lý" and len(content_val) > 250:
+                content_val = content_val[:250] + "..."
+            history_lines.append(f"{role_label}: {content_val}")
+
+        if not history_lines:
+            return question
+
+        history_text = "\n".join(history_lines)
+        prompt = (
+            "Dựa vào lịch sử cuộc trò chuyện và câu hỏi mới nhất của học viên, "
+            "hãy viết lại câu hỏi đó thành một câu hỏi độc lập, đầy đủ chủ ngữ và ngữ cảnh rõ ràng để tìm kiếm tài liệu môn học.\n\n"
+            f"Lịch sử trò chuyện gần đây:\n{history_text}\n\n"
+            f"Câu hỏi của học viên: {question}\n\n"
+            "QUY TẮC:\n"
+            "1. Chỉ trả về DUY NHẤT câu hỏi đã viết lại, không thêm bất kỳ lời dẫn hay giải thích nào.\n"
+            "2. Nếu câu hỏi đã đầy đủ ngữ cảnh hoặc là câu chào hỏi, giữ nguyên câu hỏi.\n"
+            "3. Tuyệt đối không trả lời câu hỏi, chỉ viết lại câu hỏi."
+        )
+
+        try:
+            generator = GeminiGenerator()
+            rewritten = generator.generate(
+                system_prompt="Bạn là chuyên gia tinh chỉnh câu truy vấn tìm kiếm cho hệ thống RAG.",
+                user_message=prompt,
+            )
+            rewritten = rewritten.strip().strip('"').strip("'")
+            if rewritten and len(rewritten) > 2 and not rewritten.startswith("("):
+                logger.info("Đã viết lại query từ '%s' -> '%s'", question, rewritten)
+                return rewritten
+        except Exception as err:
+            logger.warning("Không thể viết lại truy vấn, sử dụng câu hỏi gốc: %s", err)
+
+        return question
+
+    def ask(
+        self,
+        course_id: int,
+        question: str,
+        chat_history: list[Any] | None = None,
+        top_k: int = 4,
+    ) -> dict[str, Any]:
         """
         Nhận câu hỏi của người học, tìm kiếm tài liệu liên quan bằng Hybrid Search,
         tạo ngữ cảnh và gửi tới LLM Gemini để sinh câu trả lời.
         """
+        search_query = self.reformulate_query(question, chat_history)
+
         collection_name = f"course_{course_id}"
         chroma_store = ChromaVectorStore(
             db_dir=str(CHROMA_DIR),
@@ -187,9 +255,9 @@ class CourseRAG:
 
         if has_bm25:
             retriever = HybridRetriever(vector_retriever=vector_retriever, bm25_store=bm25_store)
-            retrieved = retriever.retrieve(question, top_k=top_k)
+            retrieved = retriever.retrieve(search_query, top_k=top_k)
         else:
-            retrieved = vector_retriever.retrieve(question, top_k=top_k)
+            retrieved = vector_retriever.retrieve(search_query, top_k=top_k)
 
         prompt_builder = Prompt(system_prompt=SYSTEM_PROMPT)
 
@@ -204,7 +272,11 @@ class CourseRAG:
                 "answer": answer,
             }
 
-        user_message = prompt_builder.build_user_message(question, retrieved)
+        user_message = prompt_builder.build_user_message(
+            question=question,
+            retrieved=retrieved,
+            chat_history=chat_history,
+        )
         generator = GeminiGenerator()
         answer = generator.generate(
             system_prompt=prompt_builder.system_prompt,
