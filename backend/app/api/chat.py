@@ -3,7 +3,9 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.api.auth import get_current_user
 from app.api.courses import get_owned_course
@@ -119,7 +121,8 @@ def send_chat_message(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    chat = get_owned_chat(chat_id, course_id, current_user.id, db)
+    user_id = current_user.id
+    chat = get_owned_chat(chat_id, course_id, user_id, db)
 
     # Lấy lịch sử hội thoại gần nhất trước câu hỏi này (tối đa 6 tin nhắn gần nhất)
     recent_messages = db.scalars(
@@ -140,7 +143,10 @@ def send_chat_message(
     )
     db.add(user_message)
     db.commit()
-    db.refresh(user_message)
+    user_message_response = ChatMessageResponse.model_validate(user_message)
+
+    # Trả kết nối DB trước khi chờ Gemini, nếu không vài người hỏi cùng lúc sẽ làm cạn pool
+    db.close()
 
     try:
         result = CourseRAG().ask(
@@ -165,6 +171,8 @@ def send_chat_message(
             detail="Không thể xử lý câu hỏi lúc này",
         ) from err
 
+    # Cuộc trò chuyện có thể đã bị xóa trong lúc chờ câu trả lời
+    chat = get_owned_chat(chat_id, course_id, user_id, db)
     assistant_message = ChatMessage(
         session_id=chat.id,
         role="assistant",
@@ -175,11 +183,15 @@ def send_chat_message(
         chat.title = clean_title[:40] + ("..." if len(clean_title) > 40 else "")
     chat.updated_at = datetime.now(timezone.utc)
     db.add(assistant_message)
-    db.commit()
+    try:
+        db.commit()
+    except (IntegrityError, StaleDataError) as err:
+        db.rollback()
+        raise HTTPException(status_code=404, detail="Chat session not found") from err
     db.refresh(assistant_message)
 
     return SendMessageResponse(
-        user_message=user_message,
+        user_message=user_message_response,
         assistant_message=assistant_message,
     )
 

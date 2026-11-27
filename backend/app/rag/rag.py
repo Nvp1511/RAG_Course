@@ -3,10 +3,13 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from uuid import uuid4
 
-from sqlalchemy import select
+from chromadb.errors import NotFoundError
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from app.rag import index_store
 from app.rag.embedders import BaseEmbedder, GeminiEmbedder
 from app.rag.generators import GeminiGenerator
 from app.rag.loader import Loader
@@ -14,7 +17,7 @@ from app.rag.prompt import Prompt, SYSTEM_PROMPT
 from app.rag.retrievers import HybridRetriever, VectorRetriever
 from app.rag.retrievers.bm25store import BM25Store
 from app.rag.splitter import Splitter
-from app.rag.vectorstores import ChromaVectorStore
+from app.rag.vectorstores.chroma import ChromaVectorStore, delete_collection
 from app.models.document import Document
 from app.storage import download_from_r2, is_r2_configured
 
@@ -26,10 +29,6 @@ try:
     HAS_LOCAL_EMBEDDER = True
 except ImportError:
     HAS_LOCAL_EMBEDDER = False
-
-CHROMA_DIR = Path("chroma_db")
-BM25_DIR = Path("bm25_data")
-UPLOAD_DIR = Path("uploads")
 
 
 def get_default_embedder() -> BaseEmbedder:
@@ -63,112 +62,150 @@ class CourseRAG:
             self._embedder = get_default_embedder()
         return self._embedder
 
-    def _load_course_documents(
-        self,
-        course_id: int,
-        db: Session | None = None,
-    ) -> list[dict[str, str]]:
-        if is_r2_configured() and db is not None:
-            documents = db.scalars(
-                select(Document).where(Document.course_id == course_id)
-            ).all()
+    def _read_document(self, loader: Loader, filepath: str) -> str:
+        """Đọc nội dung một tài liệu. Trả về chuỗi rỗng nếu file thiếu, hỏng hoặc không có chữ."""
+        if filepath.startswith("courses/"):
+            if not is_r2_configured():
+                # Lỗi cấu hình server, không phải file hỏng: dừng lại, giữ nguyên chỉ mục và trạng thái
+                raise RuntimeError("Tài liệu được lưu trên R2 nhưng server chưa cấu hình R2.")
+            try:
+                content = download_from_r2(filepath)
+            except FileNotFoundError:
+                logger.warning("Không tìm thấy %s trên R2", filepath)
+                return ""
+            with TemporaryDirectory(prefix="rag-course-") as temp_dir:
+                temp_path = Path(temp_dir) / f"document{Path(filepath).suffix}"
+                temp_path.write_bytes(content)
+                return self._parse_file(loader, temp_path)
+        return self._parse_file(loader, Path(filepath))
 
-            with TemporaryDirectory(prefix=f"rag-course-{course_id}-") as temp_dir:
-                temp_path = Path(temp_dir)
-                for document in documents:
-                    if not document.filepath.startswith("courses/"):
-                        continue
-                    stored_name = Path(document.filepath).name
-                    file_path = temp_path / stored_name
-                    file_path.write_bytes(download_from_r2(document.filepath))
+    @staticmethod
+    def _parse_file(loader: Loader, path: Path) -> str:
+        # Một file hỏng không được làm hỏng lượt index của cả khóa học
+        try:
+            return loader.load_file(path)
+        except Exception as err:
+            logger.warning("Không đọc được tài liệu %s: %s", path, err)
+            return ""
 
-                return Loader(temp_path).load_documents()
-
-        course_dir = UPLOAD_DIR / "courses" / str(course_id)
-        return Loader(course_dir).load_documents()
-
-    def index_course(
-        self,
-        course_id: int,
-        db: Session | None = None,
-    ) -> dict[str, Any]:
+    def index_course(self, course_id: int, db: Session) -> dict[str, Any]:
         """
-        Đọc tài liệu từ R2 hoặc thư mục local, chia nhỏ chunk
-        và index vào ChromaDB và BM25Store.
+        Đọc tài liệu từ R2 hoặc thư mục local, chia nhỏ chunk, index vào ChromaDB và BM25Store,
+        rồi cập nhật trạng thái từng tài liệu.
+
+        Chỉ mục cũ vẫn phục vụ hỏi đáp cho tới khi chỉ mục mới sẵn sàng, và được giữ nguyên
+        nếu lượt index thất bại. Không giữ kết nối DB trong lúc đọc file và gọi Gemini.
         """
-        docs = self._load_course_documents(course_id=course_id, db=db)
+        db.close()
+        with index_store.index_lock(course_id):
+            return self._index_course(course_id, db)
 
-        if not docs:
-            return {
-                "course_id": course_id,
-                "total_documents": 0,
-                "total_chunks": 0,
-                "message": "Khóa học chưa có tài liệu nào hoặc chưa có file hợp lệ.",
-            }
+    def _index_course(self, course_id: int, db: Session) -> dict[str, Any]:
+        rows = db.execute(
+            select(Document.document_id, Document.filename, Document.filepath)
+            .where(Document.course_id == course_id)
+            .order_by(Document.document_id)
+        ).all()
+        db.close()
 
+        loader = Loader()
         splitter = Splitter(chunk_size=500, chunk_overlap=50)
         all_chunks: list[str] = []
         all_ids: list[str] = []
         all_metadatas: list[dict] = []
+        readable_ids: list[int] = []
+        failed: dict[int, str] = {}
 
-        for doc in docs:
-            raw_text = doc.get("content", "")
-            source_path = doc.get("source", "")
-            raw_filename = Path(source_path).name
-            if "_" in raw_filename and len(raw_filename.split("_")[0]) == 36:
-                filename = raw_filename.split("_", 1)[1]
-            else:
-                filename = raw_filename
-
-            chunks = splitter.chunk_text(raw_text)
+        for document_id, filename, filepath in rows:
+            text = self._read_document(loader, filepath)
+            chunks = [c.strip() for c in splitter.chunk_text(text) if c.strip()] if text else []
+            if not chunks:
+                failed[document_id] = filename
+                continue
+            readable_ids.append(document_id)
             for idx, chunk in enumerate(chunks):
-                chunk_str = chunk.strip()
-                if not chunk_str:
-                    continue
-                chunk_id = f"course_{course_id}_{filename}_{idx}"
-                all_chunks.append(chunk_str)
-                all_ids.append(chunk_id)
+                all_chunks.append(chunk)
+                # Theo document_id, vì một khóa học có thể có nhiều file trùng tên
+                all_ids.append(f"course_{course_id}_doc_{document_id}_{idx}")
                 all_metadatas.append({
                     "source": filename,
-                    "full_path": source_path,
+                    "full_path": filepath,
                     "course_id": course_id,
+                    "document_id": document_id,
                     "chunk_index": idx,
                 })
 
-        if not all_chunks:
-            return {
-                "course_id": course_id,
-                "total_documents": len(docs),
-                "total_chunks": 0,
-                "message": "Không trích xuất được đoạn văn bản nào từ tài liệu.",
-            }
+        new_store: ChromaVectorStore | None = None
+        collection_name = f"course_{course_id}_{uuid4().hex[:12]}"
+        try:
+            if all_chunks:
+                embeddings = self.embedder.embed(all_chunks, input_type="document")
+                if len(embeddings) != len(all_chunks):
+                    raise RuntimeError("Số embedding trả về không khớp số đoạn văn bản")
+                new_store = ChromaVectorStore(
+                    index_store.CHROMA_DIR, collection_name, create=True
+                )
+                new_store.add(
+                    ids=all_ids,
+                    embeddings=embeddings,
+                    documents=all_chunks,
+                    metadatas=all_metadatas,
+                )
 
-        # 1. Tạo Embeddings và lưu vào ChromaVectorStore
-        embeddings = self.embedder.embed(all_chunks, input_type="document")
-        collection_name = f"course_{course_id}"
-        chroma_store = ChromaVectorStore(
-            db_dir=str(CHROMA_DIR),
-            collection_name=collection_name,
-            reset=True,
-        )
-        chroma_store.add(
-            ids=all_ids,
-            embeddings=embeddings,
-            documents=all_chunks,
-            metadatas=all_metadatas,
-        )
+            with index_store.publish_lock(course_id):
+                # Tài liệu (hoặc cả khóa học) có thể đã bị xóa trong lúc đang index
+                existing = set(
+                    db.scalars(
+                        select(Document.document_id).where(Document.course_id == course_id)
+                    )
+                )
+                removed = set(readable_ids) - existing
+                if new_store is not None and removed:
+                    new_store.delete_where(lambda meta: meta["document_id"] in removed)
 
-        # 2. Xây dựng và lưu chỉ mục BM25
-        bm25_store = BM25Store()
-        bm25_store.build(ids=all_ids, documents=all_chunks, metadatas=all_metadatas)
-        bm25_path = BM25_DIR / f"course_{course_id}.pkl"
-        bm25_store.save(bm25_path)
+                kept = [i for i, m in enumerate(all_metadatas) if m["document_id"] in existing]
+                readable_ids = [d for d in readable_ids if d in existing]
+                failed = {d: name for d, name in failed.items() if d in existing}
 
+                for ids, status in ((readable_ids, "indexed"), (list(failed), "failed")):
+                    if ids:
+                        db.execute(
+                            update(Document)
+                            .where(Document.document_id.in_(ids))
+                            .values(status=status)
+                        )
+
+                if kept:
+                    bm25_store = BM25Store()
+                    bm25_store.build(
+                        ids=[all_ids[i] for i in kept],
+                        documents=[all_chunks[i] for i in kept],
+                        metadatas=[all_metadatas[i] for i in kept],
+                    )
+                    bm25_store.collection_name = collection_name
+                    index_store.publish(course_id, bm25_store)
+                else:
+                    index_store.drop_index(course_id)
+                new_store = None  # đã được công bố hoặc đã dọn
+                db.commit()
+        except Exception:
+            db.rollback()
+            if new_store is not None:
+                delete_collection(index_store.CHROMA_DIR, collection_name)
+            raise
+
+        if kept:
+            message = "Index tài liệu khóa học thành công."
+        elif failed:
+            message = "Không trích xuất được đoạn văn bản nào từ tài liệu."
+        else:
+            message = "Khóa học chưa có tài liệu nào hoặc chưa có file hợp lệ."
         return {
             "course_id": course_id,
-            "total_documents": len(docs),
-            "total_chunks": len(all_chunks),
-            "message": "Index tài liệu khóa học thành công.",
+            "total_documents": len(readable_ids),
+            "total_chunks": len(kept),
+            "failed_files": list(failed.values()),
+            "message": message,
         }
 
     def reformulate_query(
@@ -228,6 +265,27 @@ class CourseRAG:
 
         return question
 
+    def _retrieve(self, course_id: int, query: str, top_k: int) -> list[tuple[str, dict]]:
+        # Gọi Gemini trước khi mở chỉ mục, để khoảng thời gian dùng chỉ mục là ngắn nhất
+        query_embedding = self.embedder.embed([query], input_type="query")[0]
+
+        bm25_store: BM25Store | None = None
+        for _ in range(5):
+            bm25_store = index_store.load_bm25(course_id)
+            try:
+                chroma_store = index_store.open_vector_store(course_id, bm25_store)
+                retriever = VectorRetriever(self.embedder, chroma_store, query_embedding)
+                if bm25_store is not None:
+                    retriever = HybridRetriever(vector_retriever=retriever, bm25_store=bm25_store)
+                return retriever.retrieve(query, top_k=top_k)
+            except NotFoundError:
+                continue  # chỉ mục vừa được thay bằng bản mới: đọc lại
+
+        if bm25_store is None:
+            return []  # khóa học chưa được index
+        logger.warning("Khóa học %s thiếu collection Chroma, chỉ dùng BM25", course_id)
+        return bm25_store.query(query, top_k)
+
     def ask(
         self,
         course_id: int,
@@ -241,23 +299,7 @@ class CourseRAG:
         """
         search_query = self.reformulate_query(question, chat_history)
 
-        collection_name = f"course_{course_id}"
-        chroma_store = ChromaVectorStore(
-            db_dir=str(CHROMA_DIR),
-            collection_name=collection_name,
-            reset=False,
-        )
-        vector_retriever = VectorRetriever(embedder=self.embedder, store=chroma_store)
-
-        bm25_store = BM25Store()
-        bm25_path = BM25_DIR / f"course_{course_id}.pkl"
-        has_bm25 = bm25_store.load(bm25_path)
-
-        if has_bm25:
-            retriever = HybridRetriever(vector_retriever=vector_retriever, bm25_store=bm25_store)
-            retrieved = retriever.retrieve(search_query, top_k=top_k)
-        else:
-            retrieved = vector_retriever.retrieve(search_query, top_k=top_k)
+        retrieved = self._retrieve(course_id, search_query, top_k)
 
         prompt_builder = Prompt(system_prompt=SYSTEM_PROMPT)
 

@@ -1,9 +1,12 @@
+import logging
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import boto3
 from botocore.config import Config
+
+logger = logging.getLogger(__name__)
 
 
 def is_r2_configured() -> bool:
@@ -44,10 +47,14 @@ def upload_to_r2(key: str, content: bytes, content_type: str) -> str:
 
 
 def download_from_r2(key: str) -> bytes:
-    response = get_r2_client().get_object(
-        Bucket=os.environ["R2_BUCKET_NAME"],
-        Key=key,
-    )
+    client = get_r2_client()
+    try:
+        response = client.get_object(
+            Bucket=os.environ["R2_BUCKET_NAME"],
+            Key=key,
+        )
+    except client.exceptions.NoSuchKey as err:
+        raise FileNotFoundError(key) from err
     return response["Body"].read()
 
 
@@ -63,3 +70,17 @@ def delete_from_r2(key: str) -> None:
         Bucket=os.environ["R2_BUCKET_NAME"],
         Key=key,
     )
+
+
+def delete_stored_file(filepath: str) -> None:
+    """
+    Xóa file gốc của tài liệu đã xóa khỏi DB. Lỗi ở bước này chỉ để lại file thừa
+    nên được ghi log thay vì làm hỏng yêu cầu.
+    """
+    try:
+        if is_r2_configured() and filepath.startswith("courses/"):
+            delete_from_r2(filepath)
+        else:
+            Path(filepath).unlink(missing_ok=True)
+    except Exception:
+        logger.exception("Không xóa được file lưu trữ %s", filepath)

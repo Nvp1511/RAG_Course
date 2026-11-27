@@ -39,41 +39,8 @@ def _get_markitdown_instance() -> Any:
     return MarkItDown()
 
 
-try:
-    from markitdown import MarkItDown
-    from openai import OpenAI
-    HAS_MARKITDOWN = True
-except ImportError:
-    HAS_MARKITDOWN = False
-
-logger = logging.getLogger(__name__)
-
-
-def _get_markitdown_instance() -> Any:
-    if not HAS_MARKITDOWN:
-        return None
-
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if api_key:
-        try:
-            client = OpenAI(
-                api_key=api_key,
-                base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-            )
-            return MarkItDown(
-                llm_client=client,
-                llm_model="gemini-2.5-flash",
-                llm_prompt="Mô tả chi tiết nội dung, văn bản, bảng biểu hoặc sơ đồ trong hình ảnh này bằng tiếng Việt.",
-            )
-        except Exception as err:
-            logger.warning("Không thể khởi tạo MarkItDown với Gemini LLM client: %s. Dùng chế độ mặc định.", err)
-
-    return MarkItDown()
-
-
 class Loader:
-    def __init__(self, doc_dir: str | Path):
-        self.doc_dir = Path(doc_dir)
+    def __init__(self):
         self.md = _get_markitdown_instance()
 
     def read_pdf(self, path: Path) -> str:
@@ -157,34 +124,24 @@ class Loader:
                 logger.warning("Không thể đọc file %s qua MarkItDown: %s", path.name, err)
         return ""
 
-    def load_documents(self) -> list[dict[str, str]]:
-        if not self.doc_dir.exists():
-            return []
-        documents = []
-        for file_path in self.doc_dir.iterdir():
-            if file_path.is_dir():
-                continue
-            suffix = file_path.suffix.lower()
-            content = ""
+    def load_file(self, path: Path) -> str:
+        """Đọc nội dung một file. Ném lỗi nếu file hỏng hoặc định dạng không hỗ trợ."""
+        suffix = path.suffix.lower()
+        if suffix in {".txt", ".md"}:
+            content = self.read_text_file(path)
+        elif suffix == ".pdf":
+            content = self.read_pdf(path)
+        elif suffix in {".docx", ".doc"}:
+            content = self.read_docs(path)
+        elif suffix in {".png", ".jpg", ".jpeg"}:
+            content = self.read_image(path)
+        elif suffix in {".pptx", ".xlsx"}:
+            content = self.read_general(path)
+        else:
+            raise ValueError(f"Định dạng {suffix} chưa được hỗ trợ")
 
-            if suffix in {".txt", ".md"}:
-                content = self.read_text_file(file_path)
-            elif suffix == ".pdf":
-                content = self.read_pdf(file_path)
-            elif suffix in {".docx", ".doc"}:
-                content = self.read_docs(file_path)
-            elif suffix in {".png", ".jpg", ".jpeg"}:
-                content = self.read_image(file_path)
-            elif suffix in {".pptx", ".xlsx"}:
-                content = self.read_general(file_path)
-            else:
-                continue
-
-            if content and content.strip():
-                documents.append({
-                    "content": content.strip(),
-                    "source": str(file_path),
-                })
-        return documents
-
-        
+        content = (content or "").strip()
+        # Gặp PDF/Office hỏng, MarkItDown có thể trả về nguyên dữ liệu thô của file như văn bản
+        if suffix not in {".txt", ".md"} and content.startswith(("%PDF-", "PK\x03\x04")):
+            raise ValueError("File bị hỏng, không trích xuất được văn bản")
+        return content

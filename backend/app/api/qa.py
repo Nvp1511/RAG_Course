@@ -1,12 +1,10 @@
 import logging
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.api.auth import get_current_user
 from app.api.courses import get_owned_course
 from app.database import get_db
-from app.models.document import Document
 from app.models.user import User
 from app.rag.rag import CourseRAG
 from app.schemas.qa import AskRequest, AskResponse, IndexResponse
@@ -35,7 +33,8 @@ def ask_question(
     if data.chat_history:
         history = [item.model_dump() for item in data.chat_history]
 
-    # 3. Thực hiện truy vấn RAG
+    # 3. Thực hiện truy vấn RAG (trả kết nối DB trước, vì chờ Gemini có thể rất lâu)
+    db.close()
     rag = CourseRAG()
     try:
         result = rag.ask(
@@ -73,18 +72,7 @@ def index_course_documents(
 
     rag = CourseRAG()
     try:
-        result = rag.index_course(course_id=course_id, db=db)
-
-        # Cập nhật trạng thái các file trong DB nếu có tài liệu được index
-        if result["total_chunks"] > 0:
-            db.execute(
-                update(Document)
-                .where(Document.course_id == course_id)
-                .values(status="indexed")
-            )
-            db.commit()
-
-        return result
+        return rag.index_course(course_id=course_id, db=db)
     except RuntimeError as err:
         logger.error("Lỗi cấu hình Embedder: %s", err)
         raise HTTPException(

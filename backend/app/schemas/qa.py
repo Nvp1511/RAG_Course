@@ -23,4 +23,5 @@ class IndexResponse(BaseModel):
     course_id: int
     total_documents: int
     total_chunks: int
+    failed_files: list[str] = Field(default_factory=list)
     message: str

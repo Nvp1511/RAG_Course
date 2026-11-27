@@ -16,6 +16,6 @@ rank-bm25
 sentence-transformers
 psycopg[binary]
 boto3
-markitdown
+markitdown[all]
 openai
 pdfplumber

@@ -8,6 +8,7 @@ from app.database import Base
 from app.models.user import User
 
 if TYPE_CHECKING:
+    from app.models.chat import ChatSession
     from app.models.document import Document
 
 
@@ -30,6 +31,9 @@ class Course(Base):
     owner: Mapped[User] = relationship(back_populates="courses")
     documents: Mapped[list["Document"]] = relationship(
         back_populates="course",
+        cascade="all, delete-orphan",
+    )
+    chat_sessions: Mapped[list["ChatSession"]] = relationship(
         cascade="all, delete-orphan",
     )
 

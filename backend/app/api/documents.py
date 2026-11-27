@@ -15,10 +15,9 @@ from app.models.document import Document
 from app.models.user import User
 from app.schemas.document import DocumentResponse
 
-from app.rag.rag import CourseRAG, CHROMA_DIR, BM25_DIR
-from app.rag.vectorstores.chroma import ChromaVectorStore
+from app.rag import index_store
 from app.storage import (
-    delete_from_r2,
+    delete_stored_file,
     download_from_r2,
     is_r2_configured,
     upload_to_r2,
@@ -133,7 +132,11 @@ def list_files(
     current_user: User = Depends(get_current_user),
 ):
     get_owned_course(course_id, current_user.id, db)
-    files = db.scalars(select(Document).where(Document.course_id == course_id)).all()
+    files = db.scalars(
+        select(Document)
+        .where(Document.course_id == course_id)
+        .order_by(Document.document_id)
+    ).all()
     return files
 
 
@@ -175,29 +178,17 @@ def delete_file(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    document = get_owned_document(file_id, current_user.id, db)
-    course_id = document.course_id
-    if is_r2_configured() and document.filepath.startswith("courses/"):
-        delete_from_r2(document.filepath)
-    else:
-        path = Path(document.filepath)
-        if path.exists():
-            path.unlink()
-    db.delete(document)
-    db.commit()
-    remaining_files = db.scalars(
-        select(Document).where(Document.course_id == course_id)
-    ).all()
-    if remaining_files:
-        rag = CourseRAG()
-        rag.index_course(course_id=course_id, db=db)
-    else:
-        try:
-            store = ChromaVectorStore(db_dir=str(CHROMA_DIR), collection_name=f"course_{course_id}")
-            store.client.delete_collection(f"course_{course_id}")
-        except Exception:
-            pass
-        bm25_file = BM25_DIR / f"course_{course_id}.pkl"
-        if bm25_file.exists():
-            bm25_file.unlink()
+    user_id = current_user.id
+    course_id = get_owned_document(file_id, user_id, db).course_id
+    db.close()
+
+    # Gỡ khỏi chỉ mục trước khi xóa bản ghi: nếu gỡ lỗi thì chưa mất gì và có thể thử lại
+    with index_store.publish_lock(course_id):
+        document = get_owned_document(file_id, user_id, db)
+        filepath = document.filepath
+        index_store.remove_document(course_id, file_id, filepath)
+        db.delete(document)
+        db.commit()
+
+    delete_stored_file(filepath)
     return {"message": "File deleted and search index updated"}

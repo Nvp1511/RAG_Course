@@ -1,0 +1,362 @@
+"""
+Kiểm tra luồng index / hỏi đáp / xóa với Chroma và BM25 thật, Gemini giả lập.
+Dùng DB SQLite tạm riêng, không cần .env hay mạng.
+"""
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from fastapi import HTTPException
+from sqlalchemy import create_engine, event, select
+from sqlalchemy.orm import sessionmaker
+
+from app.api import chat as chat_api
+from app.api import courses as courses_api
+from app.api import documents as documents_api
+from app.database import Base
+from app.models import ChatMessage, ChatSession, Course, Document
+from app.models.user import User
+from app.rag import index_store
+from app.rag import rag as rag_module
+from app.rag.rag import CourseRAG
+from app.rag.retrievers.bm25store import BM25Store
+from app.rag.vectorstores.chroma import ChromaVectorStore, list_collection_names
+from app.schemas.chat import SendMessageRequest
+
+
+class FakeEmbedder:
+    def __init__(self, on_document=None):
+        self.on_document = on_document
+
+    def embed(self, texts, input_type="document"):
+        if input_type == "document" and self.on_document:
+            self.on_document()
+        return [[float(len(t)), 1.0, float(sum(map(ord, t)) % 97)] for t in texts]
+
+
+class FakeGenerator:
+    def generate(self, system_prompt, user_message):
+        return user_message
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setattr(index_store, "CHROMA_DIR", tmp_path / "chroma")
+    monkeypatch.setattr(index_store, "BM25_DIR", tmp_path / "bm25")
+    monkeypatch.setattr(rag_module, "GeminiGenerator", FakeGenerator)
+    monkeypatch.setattr(rag_module, "get_default_embedder", FakeEmbedder)
+    monkeypatch.setattr(rag_module, "is_r2_configured", lambda: False)
+    monkeypatch.setattr("app.storage.is_r2_configured", lambda: False)
+    monkeypatch.setattr("app.rag.loader._get_markitdown_instance", lambda: None)
+    engine = create_engine(
+        f"sqlite:///{tmp_path}/t.db", connect_args={"check_same_thread": False}
+    )
+    event.listen(engine, "connect", lambda c, _: c.execute("PRAGMA foreign_keys=ON"))
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False)
+
+    class Env:
+        Session = session_factory
+        pool = engine.pool
+        user_id = None
+
+        def course(self):
+            with session_factory() as db:
+                if self.user_id is None:
+                    user = User(username="u", email="u@example.com", password_hash="x")
+                    db.add(user)
+                    db.commit()
+                    self.user_id = user.id
+                course = Course(user_id=self.user_id, name="c")
+                db.add(course)
+                db.commit()
+                return course.course_id
+
+        def add(self, course_id, name, content):
+            with session_factory() as db:
+                doc = Document(course_id=course_id, filename=name, filepath="")
+                db.add(doc)
+                db.flush()
+                path = tmp_path / f"{doc.document_id}_{name}"
+                path.write_bytes(content)
+                doc.filepath = str(path)
+                db.commit()
+                return doc.document_id
+
+        def index(self, course_id, embedder=None):
+            with session_factory() as db:
+                return CourseRAG(embedder or FakeEmbedder()).index_course(course_id, db)
+
+        def ask(self, course_id, question="x"):
+            return CourseRAG(FakeEmbedder()).ask(course_id, question, top_k=10)["answer"]
+
+        def statuses(self, course_id):
+            with session_factory() as db:
+                return dict(
+                    db.execute(
+                        select(Document.filename, Document.status).where(
+                            Document.course_id == course_id
+                        )
+                    ).all()
+                )
+
+        def call(self, func, *args):
+            with session_factory() as db:
+                return func(*args, db=db, current_user=db.get(User, self.user_id))
+
+    return Env()
+
+
+def test_concurrent_first_index_of_many_courses(env):
+    courses = [env.course() for _ in range(10)]
+    for i, course_id in enumerate(courses):
+        env.add(course_id, "a.txt", f"SECRET{i}x".encode())
+    with ThreadPoolExecutor(10) as ex:
+        results = list(ex.map(env.index, courses))
+    assert all(r["total_chunks"] == 1 for r in results)
+    for i, course_id in enumerate(courses):
+        answer = env.ask(course_id)
+        assert [j for j in range(10) if f"SECRET{j}x" in answer] == [i]
+
+
+def test_ask_keeps_working_while_reindexing(env):
+    course_id = env.course()
+    env.add(course_id, "a.txt", b"APPLE")
+    env.index(course_id)
+    stop = threading.Event()
+
+    def reindex():
+        while not stop.is_set():
+            env.index(course_id)
+
+    with ThreadPoolExecutor(5) as ex:
+        loop = ex.submit(reindex)
+        answers = list(ex.map(lambda _: env.ask(course_id), range(60)))
+        stop.set()
+        loop.result()
+    assert all("APPLE" in a for a in answers)
+    assert len(list_collection_names(index_store.CHROMA_DIR)) == 1
+
+
+def test_failed_reindex_keeps_old_index(env):
+    course_id = env.course()
+    env.add(course_id, "a.txt", b"APPLE")
+    env.index(course_id)
+
+    def boom():
+        raise RuntimeError("429")
+
+    with pytest.raises(RuntimeError):
+        env.index(course_id, FakeEmbedder(boom))
+    assert "APPLE" in env.ask(course_id)
+    assert len(list_collection_names(index_store.CHROMA_DIR)) == 1
+
+
+def test_duplicate_filenames(env):
+    course_id = env.course()
+    env.add(course_id, "a.txt", b"FIRST")
+    second = env.add(course_id, "a.txt", b"SECOND")
+    assert env.index(course_id)["total_chunks"] == 2
+    env.call(documents_api.delete_file, second)
+    answer = env.ask(course_id)
+    assert "FIRST" in answer and "SECOND" not in answer
+
+
+def test_bad_files_do_not_break_index_and_are_marked_failed(env):
+    course_id = env.course()
+    env.add(course_id, "ok.txt", b"GOOD")
+    env.add(course_id, "bad.docx", b"PK\x03\x04garbage")
+    env.add(course_id, "bad.pdf", b"%PDF-1.4 garbage")
+    env.add(course_id, "old.doc", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    env.add(course_id, "empty.txt", b"")
+    result = env.index(course_id)
+    assert sorted(result["failed_files"]) == ["bad.docx", "bad.pdf", "empty.txt", "old.doc"]
+    assert env.statuses(course_id) == {
+        "ok.txt": "indexed", "bad.docx": "failed", "bad.pdf": "failed",
+        "old.doc": "failed", "empty.txt": "failed",
+    }
+    assert "GOOD" in env.ask(course_id)
+
+
+def test_r2_document_without_r2_config_changes_nothing(env):
+    course_id = env.course()
+    env.add(course_id, "a.txt", b"APPLE")
+    env.index(course_id)
+    with env.Session() as db:
+        db.add(Document(course_id=course_id, filename="r2.txt", filepath="courses/1/x_r2.txt"))
+        db.commit()
+    with pytest.raises(RuntimeError):
+        env.index(course_id)
+    assert env.statuses(course_id) == {"a.txt": "indexed", "r2.txt": "uploaded"}
+    assert "APPLE" in env.ask(course_id)
+
+
+def test_document_uploaded_during_index_is_not_marked_indexed(env):
+    course_id = env.course()
+    env.add(course_id, "a.txt", b"A")
+    env.index(course_id, FakeEmbedder(lambda: env.add(course_id, "late.txt", b"LATE")))
+    assert env.statuses(course_id) == {"a.txt": "indexed", "late.txt": "uploaded"}
+
+
+def test_document_deleted_during_index_does_not_come_back(env):
+    course_id = env.course()
+    env.add(course_id, "a.txt", b"APPLE")
+    doomed = env.add(course_id, "b.txt", b"BANANA")
+    env.index(
+        course_id,
+        FakeEmbedder(lambda: env.call(documents_api.delete_file, doomed)),
+    )
+    answer = env.ask(course_id)
+    assert "APPLE" in answer and "BANANA" not in answer
+
+
+def test_course_deleted_during_index_leaves_nothing(env):
+    course_id = env.course()
+    env.add(course_id, "a.txt", b"APPLE")
+    env.index(
+        course_id,
+        FakeEmbedder(lambda: env.call(courses_api.delete_course, course_id)),
+    )
+    assert list_collection_names(index_store.CHROMA_DIR) == []
+    assert not index_store.bm25_path(course_id).exists()
+
+
+def test_delete_file_needs_no_gemini_and_removes_content(env, monkeypatch):
+    course_id = env.course()
+    doomed = env.add(course_id, "a.txt", b"APPLE")
+    env.add(course_id, "bad.docx", b"PK\x03\x04garbage")
+    env.index(course_id)
+
+    def no_gemini():
+        raise RuntimeError("Gemini down")
+
+    with monkeypatch.context() as m:
+        m.setattr(rag_module, "get_default_embedder", no_gemini)
+        env.call(documents_api.delete_file, doomed)
+    assert "APPLE" not in env.ask(course_id)
+
+
+def test_delete_file_rolls_back_when_index_removal_fails(env, monkeypatch):
+    course_id = env.course()
+    doc = env.add(course_id, "a.txt", b"APPLE")
+    env.index(course_id)
+
+    def boom(*args):
+        raise OSError("disk")
+
+    with monkeypatch.context() as m:
+        m.setattr(index_store, "remove_document", boom)
+        with pytest.raises(OSError):
+            env.call(documents_api.delete_file, doc)
+    assert env.statuses(course_id) == {"a.txt": "indexed"}
+    env.call(documents_api.delete_file, doc)
+    assert env.statuses(course_id) == {}
+
+
+@pytest.mark.parametrize("sep", ["/", "\\"])
+def test_delete_file_from_index_created_by_old_version(env, sep):
+    course_id = env.course()
+    doomed = env.add(course_id, "a.txt", b"APPLE")
+    env.add(course_id, "b.txt", b"BANANA")
+    with env.Session() as db:
+        docs = db.scalars(select(Document).order_by(Document.document_id)).all()
+        metas = [
+            {"source": d.filename, "full_path": sep.join(["tmp", index_store.stored_name(d.filepath)])}
+            for d in docs
+        ]
+    ids, texts = ["0", "1"], ["APPLE", "BANANA"]
+    store = ChromaVectorStore(index_store.CHROMA_DIR, f"course_{course_id}", create=True)
+    store.add(ids, FakeEmbedder().embed(texts), texts, metas)
+    bm25 = BM25Store()
+    bm25.build(ids, texts, metas)
+    bm25.save(index_store.bm25_path(course_id))
+
+    assert "APPLE" in env.ask(course_id)
+    env.call(documents_api.delete_file, doomed)
+    answer = env.ask(course_id)
+    assert "BANANA" in answer and "APPLE" not in answer
+
+    env.index(course_id)
+    assert f"course_{course_id}" not in list_collection_names(index_store.CHROMA_DIR)
+    assert "BANANA" in env.ask(course_id)
+
+
+def test_missing_chroma_collection_falls_back_to_bm25(env):
+    course_id = env.course()
+    env.add(course_id, "a.txt", b"APPLE")
+    env.index(course_id)
+    for name in list_collection_names(index_store.CHROMA_DIR):
+        index_store.delete_collection(index_store.CHROMA_DIR, name)
+    assert "APPLE" in env.ask(course_id)
+
+
+def test_delete_course_with_chat_history(env):
+    course_id = env.course()
+    env.add(course_id, "a.txt", b"APPLE")
+    with env.Session() as db:
+        chat = ChatSession(user_id=env.user_id, course_id=course_id)
+        chat.messages = [ChatMessage(role="user", content="hi")]
+        db.add(chat)
+        db.commit()
+    env.call(courses_api.delete_course, course_id)
+    with env.Session() as db:
+        for model in (Course, Document, ChatSession, ChatMessage):
+            assert db.scalars(select(model)).all() == []
+
+
+def test_failed_course_delete_keeps_files(env, monkeypatch, tmp_path):
+    course_id = env.course()
+    doc = env.add(course_id, "a.txt", b"APPLE")
+
+    def boom(*args):
+        raise OSError("disk")
+
+    monkeypatch.setattr(index_store, "drop_index", boom)
+    with pytest.raises(OSError):
+        env.call(courses_api.delete_course, course_id)
+    assert (tmp_path / f"{doc}_a.txt").exists()
+
+
+def _chat(env):
+    course_id = env.course()
+    with env.Session() as db:
+        chat = ChatSession(user_id=env.user_id, course_id=course_id)
+        db.add(chat)
+        db.commit()
+        return course_id, chat.id
+
+
+def test_no_db_connection_held_while_waiting_for_gemini(env, monkeypatch):
+    course_id, chat_id = _chat(env)
+    env.add(course_id, "a.txt", b"APPLE")
+    held = []
+
+    class Spy(FakeGenerator):
+        def generate(self, **kwargs):
+            held.append(env.pool.checkedout())
+            return super().generate(**kwargs)
+
+    monkeypatch.setattr(rag_module, "GeminiGenerator", Spy)
+    env.index(course_id, FakeEmbedder(lambda: held.append(env.pool.checkedout())))
+    response = env.call(
+        chat_api.send_chat_message, course_id, chat_id, SendMessageRequest(question="hi")
+    )
+    assert response.user_message.content == "hi"
+    assert "APPLE" in response.assistant_message.content
+    assert held == [0, 0]
+
+
+def test_chat_deleted_while_answering_returns_404(env, monkeypatch):
+    course_id, chat_id = _chat(env)
+
+    class Deleting:
+        def ask(self, **kwargs):
+            env.call(chat_api.delete_chat_session, course_id, chat_id)
+            return {"answer": "x"}
+
+    monkeypatch.setattr(chat_api, "CourseRAG", Deleting)
+    with pytest.raises(HTTPException) as err:
+        env.call(
+            chat_api.send_chat_message, course_id, chat_id, SendMessageRequest(question="hi")
+        )
+    assert err.value.status_code == 404
