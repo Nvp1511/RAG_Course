@@ -436,7 +436,7 @@ class TestDocumentSecurity:
 
         res = client.post(
             f"/api/courses/{course_id}/files",
-            files={"file": ("image.png", b"\x89PNG", "image/png")},
+            files={"file": ("malware.exe", b"MZ", "application/octet-stream")},
             headers=headers,
         )
         assert res.status_code == 400

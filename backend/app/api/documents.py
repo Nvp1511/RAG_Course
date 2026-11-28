@@ -29,7 +29,7 @@ UPLOAD_DIR = Path("uploads")
 MAX_FILE_SIZE = 10 * 1024 * 1024
 READ_CHUNK_SIZE = 1024 * 1024
 ALLOWED_EXTENSIONS = {
-    ".pdf", ".txt", ".md", ".doc", ".docx", ".pptx", ".xlsx", ".png", ".jpg", ".jpeg"
+    ".pdf", ".txt", ".md", ".docx", ".pptx", ".xlsx", ".png", ".jpg", ".jpeg"
 }
 
 
@@ -38,8 +38,6 @@ def _has_valid_file_signature(extension: str, content: bytes) -> bool:
         return content.startswith(b"%PDF-")
     if extension in {".docx", ".pptx", ".xlsx"}:
         return content.startswith(b"PK")
-    if extension == ".doc":
-        return content.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
     if extension == ".png":
         return content.startswith(b"\x89PNG\r\n\x1a\n")
     if extension in {".jpg", ".jpeg"}:

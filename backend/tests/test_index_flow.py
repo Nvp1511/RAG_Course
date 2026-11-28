@@ -2,6 +2,7 @@
 Kiểm tra luồng index / hỏi đáp / xóa với Chroma và BM25 thật, Gemini giả lập.
 Dùng DB SQLite tạm riêng, không cần .env hay mạng.
 """
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -360,3 +361,246 @@ def test_chat_deleted_while_answering_returns_404(env, monkeypatch):
             chat_api.send_chat_message, course_id, chat_id, SendMessageRequest(question="hi")
         )
     assert err.value.status_code == 404
+
+
+# --- Cải tiến hiệu suất / độ tin cậy ---
+
+
+def test_bm25_is_cached_and_refreshed_after_publish(env):
+    course_id = env.course()
+    env.add(course_id, "a.txt", b"APPLE")
+    env.index(course_id)
+
+    first = index_store.load_bm25(course_id)
+    assert index_store.load_bm25(course_id) is first  # lần sau dùng lại bản cache
+    assert index_store.load_bm25(course_id, use_cache=False) is not first
+
+    env.add(course_id, "b.txt", b"BANANA")
+    env.index(course_id)
+    second = index_store.load_bm25(course_id)
+    assert second is not first
+    assert len(second.documents) == 2
+
+
+def test_bm25_cache_is_dropped_with_index(env):
+    course_id = env.course()
+    env.add(course_id, "a.txt", b"APPLE")
+    env.index(course_id)
+    assert index_store.load_bm25(course_id) is not None
+    env.call(courses_api.delete_course, course_id)
+    assert index_store.load_bm25(course_id) is None
+
+
+def test_delete_file_uses_chroma_filter_not_full_scan(env, monkeypatch):
+    course_id = env.course()
+    doomed = env.add(course_id, "a.txt", b"APPLE")
+    env.add(course_id, "b.txt", b"BANANA")
+    env.index(course_id)
+
+    def no_scan(self, predicate):
+        raise AssertionError("không được quét toàn bộ collection")
+
+    monkeypatch.setattr(ChromaVectorStore, "delete_where", no_scan)
+    env.call(documents_api.delete_file, doomed)
+    answer = env.ask(course_id)
+    assert "APPLE" not in answer and "BANANA" in answer
+
+
+def test_failed_rag_leaves_no_dangling_user_message(env, monkeypatch):
+    course_id, chat_id = _chat(env)
+
+    class Broken:
+        def ask(self, **kwargs):
+            raise ValueError("boom")
+
+    monkeypatch.setattr(chat_api, "CourseRAG", Broken)
+    with pytest.raises(HTTPException) as err:
+        env.call(
+            chat_api.send_chat_message, course_id, chat_id, SendMessageRequest(question="hi")
+        )
+    assert err.value.status_code == 500
+    with env.Session() as db:
+        assert db.scalars(select(ChatMessage)).all() == []
+
+
+def test_chat_messages_keep_order_user_then_assistant(env, monkeypatch):
+    course_id, chat_id = _chat(env)
+    env.add(course_id, "a.txt", b"APPLE")
+    env.index(course_id)
+    response = env.call(
+        chat_api.send_chat_message, course_id, chat_id, SendMessageRequest(question="hi")
+    )
+    assert response.user_message.id < response.assistant_message.id
+    assert response.user_message.created_at <= response.assistant_message.created_at
+
+
+def test_doc_upload_is_rejected(env):
+    import io
+
+    from fastapi import UploadFile
+
+    course_id = env.course()
+    upload = UploadFile(file=io.BytesIO(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"), filename="old.doc")
+    with pytest.raises(HTTPException) as err:
+        env.call(documents_api.upload_file, course_id, upload)
+    assert err.value.status_code == 400
+
+
+def test_needs_reformulation_only_for_short_or_referential_questions():
+    assert rag_module.needs_reformulation("Nó hoạt động thế nào?")  # ngắn
+    long_independent = (
+        "Hãy giải thích chi tiết quy trình huấn luyện mạng nơ ron nhân tạo gồm lan truyền "
+        "tiến lan truyền ngược và cập nhật trọng số theo gradient descent"
+    )
+    assert not rag_module.needs_reformulation(long_independent)
+    assert rag_module.needs_reformulation(long_independent + " ở bước trên")
+
+
+def test_course_locks_are_released_when_unused(env):
+    import gc
+
+    for course_id in range(50):
+        with index_store.index_lock(course_id):
+            with index_store.publish_lock(course_id):
+                pass
+    gc.collect()
+    assert len(index_store._locks) == 0
+
+
+def test_course_lock_is_exclusive_between_threads(env):
+    inside = []
+    overlap = []
+
+    def worker():
+        with index_store.publish_lock(1):
+            inside.append(1)
+            overlap.append(len(inside) > 1)
+            threading.Event().wait(0.02)
+            inside.pop()
+
+    threads = [threading.Thread(target=worker) for _ in range(5)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert not any(overlap)
+
+
+def test_bm25_top_k_order_matches_scores():
+    store = BM25Store()
+    store.build(
+        ids=["1", "2", "3"],
+        documents=["apple apple apple", "apple banana", "cherry"],
+        metadatas=[{}, {}, {}],
+    )
+    assert [doc for doc, _ in store.query("apple", 2)] == ["apple apple apple", "apple banana"]
+
+
+def test_embedder_batches_and_backs_off_on_429(monkeypatch):
+    from types import SimpleNamespace
+
+    from google.genai import errors
+
+    from app.rag.embedders import gemini as embedder_module
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    monkeypatch.setenv("GEMINI_EMBED_BATCH_SIZE", "2")
+    waits = []
+    monkeypatch.setattr(embedder_module.time, "sleep", waits.append)
+    embedder = embedder_module.GeminiEmbedder()
+
+    calls = []
+    failures = [429, 503]
+
+    def embed_content(model, contents):
+        calls.append(list(contents))
+        if failures:
+            code = failures.pop(0)
+            raise errors.ClientError(code, {"error": {"code": code, "message": "x", "status": "X"}})
+        return SimpleNamespace(embeddings=[SimpleNamespace(values=[float(len(t))]) for t in contents])
+
+    embedder.client = SimpleNamespace(models=SimpleNamespace(embed_content=embed_content))
+    result = embedder.embed(["a", "bb", "ccc"])
+
+    assert result == [[1.0], [2.0], [3.0]]
+    assert [len(c) for c in calls] == [2, 2, 2, 1]  # 2 lần lỗi rồi thử lại, sau đó batch cuối
+    assert waits == [2.0, 4.0]  # chờ tăng dần, không có sleep cố định giữa các batch
+
+
+def test_default_embedder_prefers_local_qwen_even_when_gemini_key_is_set(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.delenv("EMBEDDING_PROVIDER", raising=False)
+    rag_module._local_embedder.cache_clear()
+    rag_module._gemini_embedder.cache_clear()
+
+    created = []
+
+    class DummyLocal:
+        def __init__(self, model=None):
+            created.append(("local", model))
+
+    monkeypatch.setattr(rag_module, "HAS_LOCAL_EMBEDDER", True)
+    monkeypatch.setattr(rag_module, "LocalEmbedder", DummyLocal)
+    embedder = rag_module.get_default_embedder()
+    assert isinstance(embedder, DummyLocal)
+    assert created == [("local", os.environ.get("LOCAL_EMBEDDING_MODEL"))]
+
+    # Khi đặt EMBEDDING_PROVIDER=gemini thì chuyển sang GeminiEmbedder
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "gemini")
+    class DummyGemini:
+        def __init__(self):
+            created.append(("gemini", None))
+
+    monkeypatch.setattr(rag_module, "GeminiEmbedder", DummyGemini)
+    embedder2 = rag_module.get_default_embedder()
+    assert isinstance(embedder2, DummyGemini)
+    rag_module._local_embedder.cache_clear()
+    rag_module._gemini_embedder.cache_clear()
+
+
+def test_local_embedder_qwen3_uses_query_prompt_and_normalizes(monkeypatch):
+    from app.rag.embedders import local as local_module
+
+    calls = []
+
+    class DummyST:
+        def __init__(self, model_name, device=None, model_kwargs=None):
+            self.model_name = model_name
+            self.device = device
+            self.model_kwargs = model_kwargs
+            self.max_seq_length = 32768
+            self.prompts = {"query": "Instruct: Given a web search query...\nQuery:"}
+
+        def encode(self, texts, **kwargs):
+            calls.append((list(texts), kwargs))
+            return [[0.5, 0.5] for _ in texts]
+
+    monkeypatch.setattr(local_module, "SentenceTransformer", DummyST)
+    monkeypatch.setenv("LOCAL_EMBEDDING_DEVICE", "cpu")
+    embedder = local_module.LocalEmbedder()
+
+    assert embedder.model_name == "Qwen/Qwen3-Embedding-0.6B"
+    assert embedder.model.max_seq_length == 1024
+
+    doc_vecs = embedder.embed(["  tài liệu 1  ", ""], input_type="document")
+    query_vecs = embedder.embed(["câu hỏi 1"], input_type="query")
+
+    assert doc_vecs == [[0.5, 0.5]]
+    assert query_vecs == [[0.5, 0.5]]
+    assert calls[0][0] == ["tài liệu 1"]
+    assert "prompt_name" not in calls[0][1]
+    assert calls[0][1]["normalize_embeddings"] is True
+    assert calls[1][1].get("prompt_name") == "query"
+
+
+def test_dimension_mismatch_falls_back_to_bm25(env):
+    course_id = env.course()
+    env.add(course_id, "a.txt", b"APPLE")
+    # Index bằng vector 3 chiều (FakeEmbedder mặc định)
+    env.index(course_id)
+
+    class DifferentDimEmbedder:
+        def embed(self, texts, input_type="document"):
+            # Trả về vector 5 chiều (giả lập đổi từ Gemini 3072 sang Qwen3 1024 mà chưa re-index)
+            return [[1.0, 2.0, 3.0, 4.0, 5.0] for _ in texts]
+
+    answer = CourseRAG(DifferentDimEmbedder()).ask(course_id, "APPLE", top_k=4)["answer"]
+    assert "APPLE" in answer

@@ -136,16 +136,9 @@ def send_chat_message(
         for msg in reversed(recent_messages)
     ]
 
-    user_message = ChatMessage(
-        session_id=chat.id,
-        role="user",
-        content=data.question,
-    )
-    db.add(user_message)
-    db.commit()
-    user_message_response = ChatMessageResponse.model_validate(user_message)
+    asked_at = datetime.now(timezone.utc)
 
-    # Trả kết nối DB trước khi chờ Gemini, nếu không vài người hỏi cùng lúc sẽ làm cạn pool
+    
     db.close()
 
     try:
@@ -173,6 +166,12 @@ def send_chat_message(
 
     # Cuộc trò chuyện có thể đã bị xóa trong lúc chờ câu trả lời
     chat = get_owned_chat(chat_id, course_id, user_id, db)
+    user_message = ChatMessage(
+        session_id=chat.id,
+        role="user",
+        content=data.question,
+        created_at=asked_at,
+    )
     assistant_message = ChatMessage(
         session_id=chat.id,
         role="assistant",
@@ -182,16 +181,19 @@ def send_chat_message(
         clean_title = data.question.strip().replace("\n", " ")
         chat.title = clean_title[:40] + ("..." if len(clean_title) > 40 else "")
     chat.updated_at = datetime.now(timezone.utc)
+    db.add(user_message)
+    db.flush()  # user_message nhận id nhỏ hơn assistant_message
     db.add(assistant_message)
     try:
         db.commit()
     except (IntegrityError, StaleDataError) as err:
         db.rollback()
         raise HTTPException(status_code=404, detail="Chat session not found") from err
+    db.refresh(user_message)
     db.refresh(assistant_message)
 
     return SendMessageResponse(
-        user_message=user_message_response,
+        user_message=user_message,
         assistant_message=assistant_message,
     )
 
