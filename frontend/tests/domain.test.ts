@@ -2,6 +2,7 @@ import test from 'node:test';
 import * as domain from '../src/lib/domain.ts';
 import assert from 'node:assert/strict';
 import { courseColors, courseIcons, defaultCourseColor, friendlyAuthError, MAX_FILE_MB, normalizeAccountId, resolveAppearance, validateCourse, validateFile, validateUsername } from '../src/lib/domain.ts';
+import { mapApiDocs } from '../src/lib/mappers.ts';
 
 test('course names must be meaningful and not too long', () => {
   assert.ok(validateCourse(' '));
@@ -63,5 +64,30 @@ test('index messages from the backend are shown in plain words', () => {
   assert.equal(friendlyIndexMessage('Index tài liệu khóa học thành công.'), 'Đã chuẩn bị xong tài liệu, bạn có thể đặt câu hỏi.');
   assert.match(friendlyIndexMessage("Lỗi khi index tài liệu: 429 RESOURCE_EXHAUSTED {'error': ...}"), /hết hạn mức/);
   assert.match(friendlyIndexMessage('Lỗi khi index tài liệu: Stream has ended unexpectedly'), /Máy chủ gặp lỗi/);
+  assert.match(friendlyIndexMessage('Máy chủ xử lý quá thời gian chờ của cổng kết nối (524).'), /tiếp tục chuẩn bị ở nền/);
   assert.equal(friendlyIndexMessage('Khóa học chưa có tài liệu nào hoặc chưa có file hợp lệ.'), 'Khóa học chưa có tài liệu nào hoặc chưa có file hợp lệ.');
+});
+
+test('mapApiDocs maps uploaded and indexing to processing, indexed to ready, and failed with appropriate reason', () => {
+  const mapped = mapApiDocs(
+    [
+      { document_id: 1, course_id: 9, filename: 'a.pdf', filepath: 'a.pdf', status: 'uploaded', upload_at: '2026-01-01T00:00:00Z' },
+      { document_id: 2, course_id: 9, filename: 'b.pdf', filepath: 'b.pdf', status: 'indexing', upload_at: '2026-01-01T00:00:00Z' },
+      { document_id: 3, course_id: 9, filename: 'c.pdf', filepath: 'c.pdf', status: 'indexed', upload_at: '2026-01-01T00:00:00Z' },
+      { document_id: 4, course_id: 9, filename: 'd.pdf', filepath: 'd.pdf', status: 'failed', upload_at: '2026-01-01T00:00:00Z' },
+      { document_id: 5, course_id: 9, filename: 'e.pdf', filepath: 'e.pdf', status: 'failed', upload_at: '2026-01-01T00:00:00Z', error: 'Lỗi khi index tài liệu: 429 RESOURCE_EXHAUSTED' },
+    ],
+    '9',
+  );
+
+  assert.equal(mapped[0].status, 'processing');
+  assert.equal(mapped[0].statusText, 'Đang chuẩn bị…');
+  assert.equal(mapped[1].status, 'processing');
+  assert.equal(mapped[1].statusText, 'Đang chuẩn bị…');
+  assert.equal(mapped[2].status, 'ready');
+  assert.equal(mapped[2].statusText, 'Sẵn sàng để hỏi');
+  assert.equal(mapped[3].status, 'failed');
+  assert.equal(mapped[3].statusText, 'Không đọc được nội dung tệp');
+  assert.equal(mapped[4].status, 'failed');
+  assert.match(mapped[4].statusText, /hết hạn mức/);
 });

@@ -27,10 +27,14 @@ export interface SourceDocument {
   documentId: number;
   courseId: string;
   name: string;
-  /** ready = đã index, chọn được để hỏi; failed = chưa index hoặc không đọc được */
+  /** processing = đang tải lên hoặc đang chuẩn bị; ready = đã index, chọn được để hỏi; failed = không đọc được hoặc chuẩn bị lỗi */
   status: DocumentStatus;
   /** Mô tả trạng thái hiển thị dưới tên tệp */
   statusText: string;
+  /** true khi tệp là dòng tạm đang gửi lên máy chủ */
+  uploading?: boolean;
+  /** Chi tiết lỗi từ máy chủ nếu bước chuẩn bị ở nền thất bại */
+  errorDetail?: string;
 }
 
 export interface Citation {
@@ -167,6 +171,12 @@ export function friendlyAuthError(message: string) {
 export function friendlyIndexMessage(message: string) {
   if (/429|RESOURCE_EXHAUSTED|quota/i.test(message)) {
     return 'Dịch vụ AI đang tạm hết hạn mức. Vui lòng đợi vài phút rồi bấm "Chuẩn bị tài liệu" lại.';
+  }
+  if (/524|quá thời gian chờ|timeout/i.test(message)) {
+    return 'Tệp lớn nên máy chủ đang tiếp tục chuẩn bị ở nền. Vui lòng đợi thêm giây lát.';
+  }
+  if (/đang chuẩn bị tài liệu/i.test(message)) {
+    return 'Đang chuẩn bị tài liệu để hỏi đáp, tệp lớn có thể mất ít phút...';
   }
   if (/index tài liệu khóa học thành công/i.test(message)) return 'Đã chuẩn bị xong tài liệu, bạn có thể đặt câu hỏi.';
   if (/^lỗi khi index/i.test(message)) return 'Máy chủ gặp lỗi khi chuẩn bị tài liệu. Vui lòng thử lại sau.';

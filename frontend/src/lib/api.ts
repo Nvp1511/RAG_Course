@@ -18,6 +18,7 @@ let unauthorizedHandler: (() => void) | null = null;
 let connectionHandler: ((online: boolean) => void) | null = null;
 
 const OFFLINE_MESSAGE = 'Không kết nối được máy chủ RAG Course. Vui lòng thử lại sau ít phút.';
+const TIMEOUT_524_MESSAGE = 'Máy chủ xử lý quá thời gian chờ của cổng kết nối (524). Tác vụ có thể vẫn đang tiếp tục ở nền.';
 
 export interface ApiUser {
   id: number;
@@ -52,8 +53,9 @@ export interface ApiDocument {
   course_id: number;
   filename: string;
   filepath: string;
-  status: 'uploaded' | 'indexed' | string;
+  status: 'uploaded' | 'indexing' | 'indexed' | 'failed' | string;
   upload_at: string;
+  error?: string | null;
 }
 
 export interface ApiChatSession {
@@ -78,9 +80,10 @@ export interface SendMessageResponse {
 }
 
 export interface IndexResponse {
+  status?: 'indexing' | string;
   course_id: number;
-  total_documents: number;
-  total_chunks: number;
+  total_documents?: number;
+  total_chunks?: number;
   new_chunks?: number;
   failed_files?: string[];
   message: string;
@@ -178,6 +181,11 @@ export const api = {
       throw new ApiError(0, OFFLINE_MESSAGE);
     }
     connectionHandler?.(true);
+
+    // Cloudflare 524: kết nối tới máy chủ vẫn thông nhưng xử lý quá 100 giây
+    if (res.status === 524) {
+      throw new ApiError(524, TIMEOUT_524_MESSAGE);
+    }
 
     if (!res.ok) {
       let detail = `Lỗi ${res.status}`;
@@ -303,12 +311,95 @@ export const api = {
     return this.request<ApiDocument[]>(`/api/courses/${courseId}/files`);
   },
 
-  async uploadFile(courseId: number | string, file: File): Promise<ApiDocument> {
+  async uploadFile(
+    courseId: number | string,
+    file: File,
+    onProgress?: (percent: number) => void,
+  ): Promise<ApiDocument> {
     const formData = new FormData();
     formData.append('file', file);
-    return this.request<ApiDocument>(`/api/courses/${courseId}/files`, {
-      method: 'POST',
-      body: formData,
+
+    if (typeof XMLHttpRequest === 'undefined') {
+      return this.request<ApiDocument>(`/api/courses/${courseId}/files`, {
+        method: 'POST',
+        body: formData,
+      });
+    }
+
+    const token = this.getToken();
+    const url = `${API_BASE}/api/courses/${courseId}/files`;
+
+    return new Promise<ApiDocument>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', url);
+      if (token) {
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      }
+
+      if (onProgress && xhr.upload) {
+        xhr.upload.onprogress = event => {
+          if (event.lengthComputable && event.total > 0) {
+            onProgress(Math.min(100, Math.round((event.loaded / event.total) * 100)));
+          }
+        };
+      }
+
+      xhr.onerror = () => {
+        connectionHandler?.(false);
+        reject(new ApiError(0, OFFLINE_MESSAGE));
+      };
+      xhr.ontimeout = () => {
+        connectionHandler?.(false);
+        reject(new ApiError(0, OFFLINE_MESSAGE));
+      };
+      xhr.onabort = () => {
+        reject(new ApiError(0, 'Đã hủy tải tệp lên.'));
+      };
+
+      xhr.onload = () => {
+        if (xhr.status === 502 || xhr.status === 504) {
+          connectionHandler?.(false);
+          reject(new ApiError(0, OFFLINE_MESSAGE));
+          return;
+        }
+        connectionHandler?.(true);
+
+        if (xhr.status === 524) {
+          reject(new ApiError(524, TIMEOUT_524_MESSAGE));
+          return;
+        }
+
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            resolve(JSON.parse(xhr.responseText) as ApiDocument);
+          } catch {
+            reject(new ApiError(xhr.status, 'Phản hồi máy chủ không hợp lệ.'));
+          }
+          return;
+        }
+
+        let detail = `Lỗi ${xhr.status}`;
+        try {
+          const errorData = JSON.parse(xhr.responseText);
+          if (typeof errorData?.detail === 'string') {
+            detail = errorData.detail;
+          } else if (Array.isArray(errorData?.detail)) {
+            detail = errorData.detail.map((e: { msg?: string }) => e.msg).filter(Boolean).join(', ');
+          } else if (errorData?.message) {
+            detail = errorData.message;
+          }
+        } catch {
+          detail = xhr.statusText || detail;
+        }
+
+        if (xhr.status === 401 && token) {
+          this.clearSession();
+          unauthorizedHandler?.();
+        }
+        reject(new ApiError(xhr.status, detail));
+      };
+
+      xhr.send(formData);
     });
   },
 

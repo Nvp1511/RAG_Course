@@ -24,6 +24,8 @@ import { mapApiDocs, mapApiSessions, parseCitations } from '../../lib/mappers';
 export interface WorkspaceMemory { draft: string; selected: string[]; conversationId: string | null }
 
 const SUGGESTIONS = ['Giải thích các khái niệm chính', 'Tóm tắt nội dung tài liệu', 'Cho tôi một ví dụ dễ hiểu'];
+const UPLOAD_CONCURRENCY = 3;
+const INDEX_POLL_MS = 3000;
 
 export function CourseWorkspacePage({
   userName,
@@ -113,11 +115,15 @@ export function CourseWorkspacePage({
   const [pending, setPending] = useState(false);
   const [indexingNow, setIndexingNow] = useState(false);
   const sending = useRef(false);
-  const indexing = useRef(false);
-  // Có tệp mới tải lên trong lúc đang chuẩn bị: chạy thêm một lượt ngay sau lượt hiện tại
-  const indexAgain = useRef(false);
+  const uploadingCount = useRef(0);
+  // Theo dõi các tài liệu đang trong lượt chuẩn bị hiện tại để báo một thông báo gọn khi hoàn tất
+  const trackedProcessingIds = useRef<Set<string>>(new Set());
+  // Các tài liệu trạng thái 'uploaded' (sót sau tải lại trang / restart server) đã được tự kích hoạt index
+  const autoTriggeredUploaded = useRef<Set<string>>(new Set());
   // Cuộc trò chuyện vừa tạo trong send(): không tải tin nhắn từ server (sẽ ghi đè tin nhắn đang gửi)
   const freshSession = useRef<string | null>(null);
+  const stateRef = useRef(state);
+  stateRef.current = state;
   const currentUi = useRef<WorkspaceMemory>({ draft, selected: [...selected], conversationId });
   currentUi.current = { draft, selected: [...selected], conversationId };
 
@@ -127,10 +133,24 @@ export function CourseWorkspacePage({
   // Tải tài liệu và danh sách cuộc trò chuyện của môn học
   useEffect(() => {
     let active = true;
+    trackedProcessingIds.current.clear();
+    autoTriggeredUploaded.current.clear();
+    setIndexingNow(false);
 
     api.listFiles(courseIdNum)
       .then(apiDocs => {
-        if (active) applyApiDocs(apiDocs, !saved);
+        if (!active) return;
+        applyApiDocs(apiDocs, !saved ? 'select-all' : 'preserve-and-add-new');
+        const orphanedUploaded = apiDocs.filter(
+          d => d.status === 'uploaded' && !autoTriggeredUploaded.current.has(String(d.document_id)),
+        );
+        if (orphanedUploaded.length > 0 && uploadingCount.current === 0) {
+          for (const d of orphanedUploaded) autoTriggeredUploaded.current.add(String(d.document_id));
+          setIndexingNow(true);
+          void api.indexCourse(courseIdNum).catch(() => {});
+        } else if (apiDocs.some(d => d.status === 'indexing')) {
+          setIndexingNow(true);
+        }
       })
       .catch(err => console.warn('Backend listFiles error', err));
 
@@ -182,6 +202,9 @@ export function CourseWorkspacePage({
 
   const documents = state.documents.filter(doc => doc.courseId === course.id);
   const selectedDocuments = documents.filter(doc => selected.has(doc.id) && doc.status === 'ready');
+  const hasUploading = documents.some(doc => doc.uploading);
+  const hasProcessingDocs = documents.some(doc => !doc.uploading && doc.status === 'processing');
+  const isBusyPreparing = indexingNow || hasProcessingDocs;
   const conversations = state.conversations
     .filter(c => c.courseId === course.id)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -191,24 +214,116 @@ export function CourseWorkspacePage({
     update(s => ({ ...s, conversations: s.conversations.map(c => (c.id === id ? fn(c) : c)) }));
   }
 
-  /** selectAllReady: chọn mọi tài liệu sẵn sàng; nếu không thì giữ lựa chọn cũ (chỉ bỏ tài liệu không còn sẵn sàng) */
-  function applyApiDocs(apiDocs: ApiDocument[], selectAllReady = true) {
+  /**
+   * select-all: chọn mọi tài liệu sẵn sàng (lần đầu mở môn chưa có bộ nhớ).
+   * preserve-and-add-new: giữ lựa chọn cũ của người dùng và tự tích chọn các tài liệu vừa chuyển sang sẵn sàng.
+   */
+  function applyApiDocs(
+    apiDocs: ApiDocument[],
+    mode: 'select-all' | 'preserve-and-add-new' = 'preserve-and-add-new',
+  ) {
     const mapped = mapApiDocs(apiDocs, course.id);
     const readyIds = mapped.filter(d => d.status === 'ready').map(d => d.id);
-    update(s => ({
-      ...s,
-      documents: [...s.documents.filter(d => d.courseId !== course.id), ...mapped],
-    }));
-    setSelected(prev => (selectAllReady ? new Set(readyIds) : new Set(readyIds.filter(id => prev.has(id)))));
+    const prevNonReadyIds = new Set(
+      stateRef.current.documents
+        .filter(d => d.courseId === course.id && !d.uploading && d.status !== 'ready')
+        .map(d => d.id),
+    );
+    const newlySelectedIds = readyIds.filter(
+      id => prevNonReadyIds.has(id) || trackedProcessingIds.current.has(id),
+    );
+    for (const doc of mapped) {
+      if (doc.status === 'processing') trackedProcessingIds.current.add(doc.id);
+    }
+
+    update(s => {
+      const activeTemps = s.documents.filter(d => d.courseId === course.id && d.uploading);
+      return {
+        ...s,
+        documents: [...s.documents.filter(d => d.courseId !== course.id), ...mapped, ...activeTemps],
+      };
+    });
+    setSelected(prev => {
+      if (mode === 'select-all') return new Set(readyIds);
+      const next = new Set(readyIds.filter(id => prev.has(id)));
+      for (const id of newlySelectedIds) next.add(id);
+      return next;
+    });
   }
 
-  async function reloadDocuments() {
+  async function reloadDocuments(mode: 'select-all' | 'preserve-and-add-new' = 'preserve-and-add-new') {
     try {
-      applyApiDocs(await api.listFiles(courseIdNum));
+      applyApiDocs(await api.listFiles(courseIdNum), mode);
     } catch (err) {
       console.warn('Backend listFiles error', err);
     }
   }
+
+  // Hỏi lại trạng thái định kỳ khi còn tài liệu đang chuẩn bị ở nền; tự dừng khi hoàn tất hoặc rời trang
+  useEffect(() => {
+    if (!isBusyPreparing) return;
+    let active = true;
+    let polling = false;
+
+    const poll = async () => {
+      if (polling) return;
+      polling = true;
+      try {
+        const apiDocs = await api.listFiles(courseIdNum);
+        if (!active) return;
+
+        const untriedUploaded = apiDocs.filter(
+          d => d.status === 'uploaded' && !autoTriggeredUploaded.current.has(String(d.document_id)),
+        );
+        if (untriedUploaded.length > 0 && uploadingCount.current === 0) {
+          for (const d of untriedUploaded) autoTriggeredUploaded.current.add(String(d.document_id));
+          void api.indexCourse(courseIdNum).catch(() => {});
+        }
+
+        const trackedSnapshot = new Set(trackedProcessingIds.current);
+        applyApiDocs(apiDocs, 'preserve-and-add-new');
+
+        const stillProcessing = apiDocs.some(d => d.status === 'uploaded' || d.status === 'indexing');
+        if (!stillProcessing && uploadingCount.current === 0) {
+          setIndexingNow(false);
+          if (trackedSnapshot.size > 0) {
+            trackedProcessingIds.current.clear();
+            const finishedDocs = apiDocs.filter(d => trackedSnapshot.has(String(d.document_id)));
+            if (finishedDocs.length > 0) {
+              const failedDocs = finishedDocs.filter(d => d.status === 'failed');
+              const systemError = failedDocs.find(d => d.error)?.error;
+              if (systemError) {
+                notify(`Chưa chuẩn bị xong tài liệu: ${friendlyIndexMessage(systemError)}`, 'error');
+              } else if (failedDocs.length > 0) {
+                const names = failedDocs.map(d => d.filename).join(', ');
+                const readyCount = finishedDocs.length - failedDocs.length;
+                notify(
+                  readyCount > 0
+                    ? `Đã chuẩn bị xong ${readyCount} tệp. Không đọc được nội dung: ${names}.`
+                    : `Không đọc được nội dung: ${names}.`,
+                  'error',
+                );
+              } else {
+                notify('Đã chuẩn bị xong tài liệu, bạn có thể đặt câu hỏi.');
+              }
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('Backend poll listFiles error', err);
+      } finally {
+        polling = false;
+      }
+    };
+
+    const timer = setInterval(() => {
+      void poll();
+    }, INDEX_POLL_MS);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [isBusyPreparing, courseIdNum, course.id]);
 
   async function upload(incoming: File[]) {
     const notices: string[] = [];
@@ -226,18 +341,63 @@ export function CourseWorkspacePage({
       return;
     }
 
-    notify(`Đang tải lên ${validFiles.length} tệp...`);
+    const entries = validFiles.map(file => ({ file, tempId: `temp-${crypto.randomUUID()}` }));
+    const tempDocs: SourceDocument[] = entries.map(({ file, tempId }) => ({
+      id: tempId,
+      documentId: -1,
+      courseId: course.id,
+      name: file.name,
+      status: 'processing',
+      statusText: 'Đang tải lên…',
+      uploading: true,
+    }));
+    update(s => ({ ...s, documents: [...s.documents, ...tempDocs] }));
+    notify(`Đang tải lên ${entries.length} tệp...`);
+
+    uploadingCount.current += entries.length;
     let uploaded = 0;
-    for (const file of validFiles) {
-      try {
-        await api.uploadFile(courseIdNum, file);
-        uploaded += 1;
-      } catch (err) {
-        notices.push(`${file.name}: ${err instanceof Error ? err.message : 'tải lên thất bại.'}`);
+    let nextIndex = 0;
+
+    const uploadWorker = async () => {
+      while (nextIndex < entries.length) {
+        const current = entries[nextIndex];
+        nextIndex += 1;
+        let lastPct = -1;
+        try {
+          const apiDoc = await api.uploadFile(courseIdNum, current.file, pct => {
+            if (pct !== 100 && pct - lastPct < 5) return;
+            lastPct = pct;
+            const nextText = pct < 100 ? `Đang tải lên… ${pct}%` : 'Đang lưu tệp…';
+            update(s => ({
+              ...s,
+              documents: s.documents.map(d => (d.id === current.tempId ? { ...d, statusText: nextText } : d)),
+            }));
+          });
+          const [mappedDoc] = mapApiDocs([apiDoc], course.id);
+          trackedProcessingIds.current.add(mappedDoc.id);
+          autoTriggeredUploaded.current.add(mappedDoc.id);
+          update(s => ({
+            ...s,
+            documents: s.documents.map(d => (d.id === current.tempId ? mappedDoc : d)),
+          }));
+          uploaded += 1;
+        } catch (err) {
+          update(s => ({
+            ...s,
+            documents: s.documents.filter(d => d.id !== current.tempId),
+          }));
+          notices.push(`${current.file.name}: ${err instanceof Error ? err.message : 'tải lên thất bại.'}`);
+        }
       }
+    };
+
+    try {
+      const workerCount = Math.min(UPLOAD_CONCURRENCY, entries.length);
+      await Promise.all(Array.from({ length: workerCount }, () => uploadWorker()));
+    } finally {
+      uploadingCount.current = Math.max(0, uploadingCount.current - entries.length);
     }
-    // Luôn làm mới danh sách để thấy tệp đã lên máy chủ, kể cả khi bước index sau đó lỗi
-    await reloadDocuments();
+
     if (!uploaded) {
       notify(notices.join(' ') || 'Không tải lên được tệp nào.', 'error');
       return;
@@ -246,36 +406,48 @@ export function CourseWorkspacePage({
   }
 
   async function runIndex(prefix = '', notices: string[] = []) {
-    if (indexing.current) {
-      indexAgain.current = true;
-      notify([prefix, 'Tài liệu mới sẽ được chuẩn bị ngay sau lượt đang chạy.', ...notices].filter(Boolean).join(' '));
-      return;
+    for (const doc of stateRef.current.documents) {
+      if (doc.courseId === course.id && !doc.uploading && doc.status !== 'ready') {
+        trackedProcessingIds.current.add(doc.id);
+        autoTriggeredUploaded.current.add(doc.id);
+      }
     }
-    indexing.current = true;
     setIndexingNow(true);
     update(s => ({
       ...s,
       documents: s.documents.map(d =>
-        d.courseId === course.id && d.status !== 'ready' ? { ...d, status: 'processing', statusText: 'Đang chuẩn bị…' } : d,
+        d.courseId === course.id && !d.uploading && d.status !== 'ready'
+          ? { ...d, status: 'processing', statusText: 'Đang chuẩn bị…', errorDetail: undefined }
+          : d,
       ),
     }));
-    notify(`${prefix} Đang chuẩn bị tài liệu để hỏi đáp, tệp lớn có thể mất vài phút...`.trim());
+
     try {
       const res = await api.indexCourse(courseIdNum);
-      const parts = [prefix, friendlyIndexMessage(res.message)];
+      const statusMsg = res.status === 'indexing'
+        ? 'Đang chuẩn bị tài liệu để hỏi đáp, tệp lớn có thể mất ít phút...'
+        : friendlyIndexMessage(res.message);
+      const parts = [prefix, statusMsg];
       if (res.failed_files?.length) parts.push(`Không đọc được nội dung: ${res.failed_files.join(', ')}.`);
       notify([...parts, ...notices].filter(Boolean).join(' '), res.failed_files?.length || notices.length ? 'error' : undefined);
+      if (res.status && res.status !== 'indexing') {
+        setIndexingNow(false);
+        await reloadDocuments('preserve-and-add-new');
+      }
     } catch (err) {
+      const status = (err as { status?: number }).status;
+      if (status === 524 || status === 504) {
+        notify(
+          [prefix, friendlyIndexMessage(err instanceof Error ? err.message : '524'), ...notices].filter(Boolean).join(' '),
+          notices.length ? 'error' : undefined,
+        );
+        return;
+      }
+      setIndexingNow(false);
+      trackedProcessingIds.current.clear();
       const reason = err instanceof Error ? friendlyIndexMessage(err.message) : 'Lỗi không xác định.';
       notify([prefix, `Chưa chuẩn bị xong tài liệu: ${reason}`, ...notices].filter(Boolean).join(' '), 'error');
-    } finally {
-      indexing.current = false;
-      setIndexingNow(false);
-      await reloadDocuments();
-      if (indexAgain.current) {
-        indexAgain.current = false;
-        void runIndex();
-      }
+      await reloadDocuments('preserve-and-add-new');
     }
   }
 
@@ -415,9 +587,14 @@ export function CourseWorkspacePage({
         </div>
         <div className="workspace-actions">
           {documents.length > 0 && (
-            <button className="button button-quiet" title="Chuẩn bị các tài liệu chưa sẵn sàng để hỏi đáp" disabled={indexingNow} onClick={() => void runIndex()}>
-              <RefreshCw size={15} className={indexingNow ? 'spin' : ''} />
-              <span>{indexingNow ? 'Đang chuẩn bị…' : 'Chuẩn bị tài liệu'}</span>
+            <button
+              className="button button-quiet"
+              title="Chuẩn bị các tài liệu chưa sẵn sàng để hỏi đáp"
+              disabled={isBusyPreparing || hasUploading}
+              onClick={() => void runIndex()}
+            >
+              <RefreshCw size={15} className={isBusyPreparing ? 'spin' : ''} />
+              <span>{isBusyPreparing ? 'Đang chuẩn bị…' : 'Chuẩn bị tài liệu'}</span>
             </button>
           )}
           <button

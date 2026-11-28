@@ -126,7 +126,8 @@ function AppShell({ user, onLogout }: { user: User; onLogout: () => void }) {
         for (const detail of details) {
           if (!detail) continue;
           const id = detail.course.id;
-          documents = [...documents.filter(d => d.courseId !== id), ...mapApiDocs(detail.files, id)];
+          const activeTemps = documents.filter(d => d.courseId === id && d.uploading);
+          documents = [...documents.filter(d => d.courseId !== id), ...mapApiDocs(detail.files, id), ...activeTemps];
           // Giữ tin nhắn đã tải của các cuộc trò chuyện còn tồn tại
           const loaded = new Map(conversations.filter(c => c.courseId === id).map(c => [c.id, c.messages]));
           conversations = [

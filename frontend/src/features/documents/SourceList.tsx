@@ -135,7 +135,14 @@ export function SourceList({
                 />
               </label>
               <FileText className="source-file-icon" size={18} />
-              <button className="source-name" title={doc.name} onClick={() => onView(doc)}>
+              <button
+                className="source-name"
+                title={doc.name}
+                disabled={doc.uploading}
+                onClick={() => {
+                  if (!doc.uploading) onView(doc);
+                }}
+              >
                 <strong>{doc.name}</strong>
                 <span>
                   {doc.status === 'processing' ? (
@@ -148,39 +155,41 @@ export function SourceList({
                   {doc.statusText}
                 </span>
               </button>
-              <div className="source-menu" ref={menu === doc.id ? menuContainer : undefined}>
-                <button
-                  className="icon-button"
-                  aria-label={`Tùy chọn tài liệu ${doc.name}`}
-                  aria-expanded={menu === doc.id}
-                  onClick={() => setMenu(menu === doc.id ? null : doc.id)}
-                >
-                  <MoreHorizontal size={17} />
-                </button>
-                {menu === doc.id && (
-                  <div className="dropdown">
-                    <button onClick={() => { setMenu(null); onView(doc); }}>
-                      <FileText size={14} /> Xem tài liệu
-                    </button>
-                    {doc.status === 'failed' && (
-                      <button onClick={() => { setMenu(null); onRetry(doc); }}>
-                        <RefreshCw size={14} /> Chuẩn bị lại
+              {!doc.uploading && (
+                <div className="source-menu" ref={menu === doc.id ? menuContainer : undefined}>
+                  <button
+                    className="icon-button"
+                    aria-label={`Tùy chọn tài liệu ${doc.name}`}
+                    aria-expanded={menu === doc.id}
+                    onClick={() => setMenu(menu === doc.id ? null : doc.id)}
+                  >
+                    <MoreHorizontal size={17} />
+                  </button>
+                  {menu === doc.id && (
+                    <div className="dropdown">
+                      <button onClick={() => { setMenu(null); onView(doc); }}>
+                        <FileText size={14} /> Xem tài liệu
                       </button>
-                    )}
-                    <button
-                      className="danger-text"
-                      onClick={() => {
-                        // Trả focus về nút menu trước khi mở hộp thoại xác nhận
-                        menuContainer.current?.querySelector('button')?.focus();
-                        setMenu(null);
-                        onDelete(doc);
-                      }}
-                    >
-                      <Trash2 size={14} /> Xóa nguồn
-                    </button>
-                  </div>
-                )}
-              </div>
+                      {doc.status === 'failed' && (
+                        <button onClick={() => { setMenu(null); onRetry(doc); }}>
+                          <RefreshCw size={14} /> Chuẩn bị lại
+                        </button>
+                      )}
+                      <button
+                        className="danger-text"
+                        onClick={() => {
+                          // Trả focus về nút menu trước khi mở hộp thoại xác nhận
+                          menuContainer.current?.querySelector('button')?.focus();
+                          setMenu(null);
+                          onDelete(doc);
+                        }}
+                      >
+                        <Trash2 size={14} /> Xóa nguồn
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </li>
           ))}
         </ul>
