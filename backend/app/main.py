@@ -1,6 +1,6 @@
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
+load_dotenv()  # không ghi đè biến môi trường đã đặt sẵn bởi nền tảng deploy
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware

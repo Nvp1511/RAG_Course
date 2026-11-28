@@ -1,5 +1,6 @@
 import logging
 import os
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,15 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+@lru_cache(maxsize=2)
+def _gemini_openai_client(api_key: str) -> Any:
+    # Tận dụng endpoint tương thích OpenAI của Google Gemini để MarkItDown nhận diện và đọc hình ảnh
+    return OpenAI(
+        api_key=api_key,
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+    )
+
+
 def _get_markitdown_instance() -> Any:
     if not HAS_MARKITDOWN:
         return None
@@ -23,13 +33,8 @@ def _get_markitdown_instance() -> Any:
     api_key = os.environ.get("GEMINI_API_KEY")
     if api_key:
         try:
-            # Tận dụng endpoint tương thích OpenAI của Google Gemini để MarkItDown nhận diện và đọc hình ảnh
-            client = OpenAI(
-                api_key=api_key,
-                base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-            )
             return MarkItDown(
-                llm_client=client,
+                llm_client=_gemini_openai_client(api_key),
                 llm_model="gemini-2.5-flash",
                 llm_prompt="Mô tả chi tiết nội dung, văn bản, bảng biểu hoặc sơ đồ trong hình ảnh này bằng tiếng Việt.",
             )
@@ -131,7 +136,7 @@ class Loader:
             content = self.read_text_file(path)
         elif suffix == ".pdf":
             content = self.read_pdf(path)
-        elif suffix in {".docx", ".doc"}:
+        elif suffix == ".docx":
             content = self.read_docs(path)
         elif suffix in {".png", ".jpg", ".jpeg"}:
             content = self.read_image(path)

@@ -1,11 +1,13 @@
 import logging
 import os
+import re
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 from uuid import uuid4
 
-from chromadb.errors import NotFoundError
+from chromadb.errors import InvalidArgumentError, InvalidDimensionException, NotFoundError
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
@@ -23,6 +25,23 @@ from app.storage import download_from_r2, is_r2_configured
 
 logger = logging.getLogger(__name__)
 
+# Câu hỏi ngắn hoặc chứa từ tham chiếu thì mới cần nhờ LLM viết lại thành câu độc lập
+SHORT_QUESTION_WORDS = 12
+REFERENCE_MARKERS = (
+    "nó", "này", "đó", "kia", "ấy", "đấy", "trên", "còn", "trước", "tiếp theo",
+    "sau đó", "vừa rồi", "it", "this", "that", "they", "them", "these", "those",
+)
+
+
+def needs_reformulation(question: str) -> bool:
+    """Câu hỏi dài và không có từ tham chiếu thường đã đủ ngữ cảnh: bỏ qua một lượt gọi LLM."""
+    words = re.findall(r"\w+", question.lower())
+    if len(words) <= SHORT_QUESTION_WORDS:
+        return True
+    padded = f" {' '.join(words)} "
+    return any(f" {marker} " in padded for marker in REFERENCE_MARKERS)
+
+
 # Kiểm tra nếu có LocalEmbedder
 try:
     from app.rag.embedders.local import LocalEmbedder
@@ -31,18 +50,40 @@ except ImportError:
     HAS_LOCAL_EMBEDDER = False
 
 
+@lru_cache(maxsize=2)
+def _gemini_embedder(api_key: str, model: str | None) -> BaseEmbedder:
+    return GeminiEmbedder()
+
+
+@lru_cache(maxsize=1)
+def _local_embedder(model: str | None) -> BaseEmbedder:
+    # Nạp model sentence-transformers rất tốn thời gian, chỉ làm một lần cho cả tiến trình
+    return LocalEmbedder(model)
+
+
 def get_default_embedder() -> BaseEmbedder:
     """
-    Ưu tiên dùng GeminiEmbedder nếu có GEMINI_API_KEY.
-    Nếu không có key và có thư viện local, fallback sang LocalEmbedder.
+    Mặc định ưu tiên dùng LocalEmbedder (Qwen/Qwen3-Embedding-0.6B).
+    Có thể đặt EMBEDDING_PROVIDER=gemini để chuyển sang GeminiEmbedder.
+    Embedder được dùng lại giữa các request.
     """
-    if os.environ.get("GEMINI_API_KEY"):
-        return GeminiEmbedder()
-    if HAS_LOCAL_EMBEDDER:
-        return LocalEmbedder()
+    provider = os.environ.get("EMBEDDING_PROVIDER", "local").strip().lower()
+    api_key = os.environ.get("GEMINI_API_KEY")
+
+    if provider == "gemini":
+        if api_key:
+            return _gemini_embedder(api_key, os.environ.get("GEMINI_EMBEDDING_MODEL"))
+        if HAS_LOCAL_EMBEDDER:
+            return _local_embedder(os.environ.get("LOCAL_EMBEDDING_MODEL"))
+    else:
+        if HAS_LOCAL_EMBEDDER:
+            return _local_embedder(os.environ.get("LOCAL_EMBEDDING_MODEL"))
+        if api_key:
+            return _gemini_embedder(api_key, os.environ.get("GEMINI_EMBEDDING_MODEL"))
+
     raise RuntimeError(
-        "Không thể khởi tạo Embedder: Vui lòng cấu hình GEMINI_API_KEY trong file .env "
-        "hoặc cài đặt sentence-transformers để dùng LocalEmbedder."
+        "Không thể khởi tạo Embedder: Vui lòng cài đặt sentence-transformers để dùng LocalEmbedder "
+        "hoặc cấu hình GEMINI_API_KEY trong file .env."
     )
 
 
@@ -161,7 +202,7 @@ class CourseRAG:
                 )
                 removed = set(readable_ids) - existing
                 if new_store is not None and removed:
-                    new_store.delete_where(lambda meta: meta["document_id"] in removed)
+                    new_store.delete_documents(removed)
 
                 kept = [i for i, m in enumerate(all_metadatas) if m["document_id"] in existing]
                 readable_ids = [d for d in readable_ids if d in existing]
@@ -215,7 +256,7 @@ class CourseRAG:
         Dựa vào lịch sử hội thoại gần nhất, chuyển câu hỏi có thể chứa đại từ (nó, cái này...)
         thành câu hỏi độc lập (standalone query) để tìm kiếm chính xác trong vector store & BM25.
         """
-        if not chat_history:
+        if not chat_history or not needs_reformulation(question):
             return question
 
         history_lines = []
@@ -280,6 +321,13 @@ class CourseRAG:
                 return retriever.retrieve(query, top_k=top_k)
             except NotFoundError:
                 continue  # chỉ mục vừa được thay bằng bản mới: đọc lại
+            except (InvalidDimensionException, InvalidArgumentError):
+                logger.warning(
+                    "Khóa học %s có số chiều vector cũ không khớp với mô hình embedding hiện tại; "
+                    "tạm dùng BM25 (vui lòng bấm Index lại khóa học).",
+                    course_id,
+                )
+                break
 
         if bm25_store is None:
             return []  # khóa học chưa được index

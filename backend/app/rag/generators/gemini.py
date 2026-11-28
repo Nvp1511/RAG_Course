@@ -2,11 +2,11 @@ import logging
 import os
 import time
 from dotenv import load_dotenv
-from google import genai
 from google.genai import errors, types
 
 load_dotenv()
 
+from app.rag.gemini_client import get_genai_client
 from .base import BaseGenerator
 
 logger = logging.getLogger(__name__)
@@ -33,7 +33,7 @@ class GeminiGenerator(BaseGenerator):
         api_key = os.environ.get("GEMINI_API_KEY")
         if not api_key:
             raise RuntimeError("Chưa đặt biến môi trường GEMINI_API_KEY. Vui lòng cấu hình trong file .env.")
-        self.client = genai.Client(api_key=api_key)
+        self.client = get_genai_client(api_key)
         primary = model_name or os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL
         fallbacks = os.environ.get("GEMINI_FALLBACK_MODELS", DEFAULT_FALLBACK_MODELS)
         names = [_normalize_model(name) for name in [primary, *fallbacks.split(",")] if name.strip()]

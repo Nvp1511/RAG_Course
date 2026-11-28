@@ -52,6 +52,12 @@ class ChromaVectorStore(BaseVectorStore):
         metadatas = results["metadatas"][0] if results.get("metadatas") else [{}] * len(chunks)
         return list(zip(chunks, metadatas))
 
+    def delete_documents(self, document_ids: set[int]) -> None:
+        """Xóa mọi đoạn thuộc các tài liệu đã cho; Chroma tự lọc theo metadata document_id."""
+        ids = sorted(document_ids)
+        if ids:
+            self.collection.delete(where={"document_id": {"$in": ids}})
+
     def delete_where(self, predicate) -> None:
         """Xóa các đoạn có metadata thỏa điều kiện."""
         data = self.collection.get(include=["metadatas"])

@@ -1,3 +1,4 @@
+import heapq
 import os
 import pickle
 import threading
@@ -41,7 +42,7 @@ class BM25Store:
             return []
         scores = self.bm25.get_scores(tokens)
         top_k = min(top_k, len(scores))
-        top_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:top_k]
+        top_indices = heapq.nlargest(top_k, range(len(scores)), key=scores.__getitem__)
         return [(self.documents[i], self.metadatas[i]) for i in top_indices]
 
     def save(self, path: str | Path):

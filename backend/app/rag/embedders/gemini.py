@@ -1,10 +1,27 @@
 import logging
 import os
 import time
-from google import genai
+
+from google.genai import errors
+
+from app.rag.gemini_client import get_genai_client
 from .base import BaseEmbedder
 
 logger = logging.getLogger(__name__)
+
+# Gemini cho phép tới 100 đoạn mỗi request; mặc định 50 để chừa biên cho giới hạn token/phút.
+DEFAULT_BATCH_SIZE = 50
+MAX_RETRIES = 5
+BASE_BACKOFF_SECONDS = 2.0
+MAX_BACKOFF_SECONDS = 30.0
+TRANSIENT_CODES = {429, 503}
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, default)))
+    except ValueError:
+        return default
 
 
 class GeminiEmbedder(BaseEmbedder):
@@ -12,55 +29,41 @@ class GeminiEmbedder(BaseEmbedder):
         api_key = os.environ.get("GEMINI_API_KEY")
         if not api_key:
             raise RuntimeError("Chưa đặt biến môi trường GEMINI_API_KEY. Vui lòng cấu hình trong file .env.")
-        self.client = genai.Client(api_key=api_key)
+        self.client = get_genai_client(api_key)
         raw_model = os.environ.get("GEMINI_EMBEDDING_MODEL") or model_name
         if raw_model.startswith("models/"):
             raw_model = raw_model.replace("models/", "")
         if "text-embedding" in raw_model:
             raw_model = "gemini-embedding-001"
         self.model_name = raw_model
+        self.batch_size = _int_env("GEMINI_EMBED_BATCH_SIZE", DEFAULT_BATCH_SIZE)
+
+    def _embed_batch(self, batch: list[str]) -> list[list[float]]:
+        """Gọi Gemini cho một batch; lỗi quá tải/hết quota thì chờ tăng dần rồi thử lại."""
+        for attempt in range(MAX_RETRIES):
+            try:
+                response = self.client.models.embed_content(
+                    model=self.model_name,
+                    contents=batch,
+                )
+                return [list(emb.values) for emb in response.embeddings]
+            except errors.APIError as err:
+                if err.code not in TRANSIENT_CODES or attempt == MAX_RETRIES - 1:
+                    raise
+                wait_seconds = min(BASE_BACKOFF_SECONDS * 2**attempt, MAX_BACKOFF_SECONDS)
+                logger.warning(
+                    "Gemini embedding lỗi %s, chờ %.0f giây rồi thử lại (lần %d/%d)",
+                    err.code, wait_seconds, attempt + 1, MAX_RETRIES,
+                )
+                time.sleep(wait_seconds)
+        raise RuntimeError("unreachable")  # vòng lặp luôn return hoặc raise
 
     def embed(self, texts: list[str], input_type: str = "document") -> list[list[float]]:
         if not texts:
             return []
-        
+
         valid_texts = [t.strip() for t in texts if t and t.strip()]
-        if not valid_texts:
-            return []
-
         embeddings: list[list[float]] = []
-        # Batching 10 đoạn mỗi request để không vượt quá giới hạn TPM (Tokens Per Minute)
-        batch_size = 10
-        for i in range(0, len(valid_texts), batch_size):
-            batch = valid_texts[i : i + batch_size]
-            
-            # Cơ chế tự động thử lại khi gặp 429 RESOURCE_EXHAUSTED
-            max_retries = 5
-            for attempt in range(max_retries):
-                try:
-                    response = self.client.models.embed_content(
-                        model=self.model_name,
-                        contents=batch,
-                    )
-                    for emb in response.embeddings:
-                        embeddings.append(list(emb.values))
-                    break
-                except Exception as err:
-                    err_msg = str(err)
-                    if ("429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg) and attempt < max_retries - 1:
-                        wait_seconds = 15
-                        logger.warning(
-                            "Gemini API vượt hạn ngạch TPM/RPM (429). Tự động chờ %d giây để hồi phục quota (lần %d/%d)...",
-                            wait_seconds,
-                            attempt + 1,
-                            max_retries,
-                        )
-                        time.sleep(wait_seconds)
-                    else:
-                        raise err
-
-            # Nghỉ 1 giây giữa các batch để bảo vệ RPM
-            if i + batch_size < len(valid_texts):
-                time.sleep(1.0)
-
+        for i in range(0, len(valid_texts), self.batch_size):
+            embeddings.extend(self._embed_batch(valid_texts[i : i + self.batch_size]))
         return embeddings
