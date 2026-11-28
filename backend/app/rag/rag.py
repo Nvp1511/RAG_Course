@@ -12,7 +12,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.rag import index_store
-from app.rag.embedders import BaseEmbedder, GeminiEmbedder
+from app.rag.embedders import BaseEmbedder, CloudflareEmbedder, GeminiEmbedder
 from app.rag.generators import GeminiGenerator
 from app.rag.loader import Loader
 from app.rag.prompt import Prompt, SYSTEM_PROMPT
@@ -42,12 +42,9 @@ def needs_reformulation(question: str) -> bool:
     return any(f" {marker} " in padded for marker in REFERENCE_MARKERS)
 
 
-# Kiểm tra nếu có LocalEmbedder
-try:
-    from app.rag.embedders.local import LocalEmbedder
-    HAS_LOCAL_EMBEDDER = True
-except ImportError:
-    HAS_LOCAL_EMBEDDER = False
+@lru_cache(maxsize=2)
+def _cloudflare_embedder(api_token: str, account_id: str, model: str | None) -> BaseEmbedder:
+    return CloudflareEmbedder(model_name=model, api_token=api_token, account_id=account_id)
 
 
 @lru_cache(maxsize=2)
@@ -57,33 +54,44 @@ def _gemini_embedder(api_key: str, model: str | None) -> BaseEmbedder:
 
 @lru_cache(maxsize=1)
 def _local_embedder(model: str | None) -> BaseEmbedder:
-    # Nạp model sentence-transformers rất tốn thời gian, chỉ làm một lần cho cả tiến trình
+    # Chỉ import torch & sentence-transformers khi người dùng chủ động đặt EMBEDDING_PROVIDER=local
+    from app.rag.embedders.local import LocalEmbedder
     return LocalEmbedder(model)
+
+
+def _embedder_id(embedder: BaseEmbedder) -> str:
+    return getattr(embedder, "embed_id", None) or type(embedder).__name__
 
 
 def get_default_embedder() -> BaseEmbedder:
     """
-    Mặc định ưu tiên dùng LocalEmbedder (Qwen/Qwen3-Embedding-0.6B).
-    Có thể đặt EMBEDDING_PROVIDER=gemini để chuyển sang GeminiEmbedder.
-    Embedder được dùng lại giữa các request.
+    Mặc định dùng CloudflareEmbedder (@cf/baai/bge-m3, vector size=1024).
+    Có thể đặt EMBEDDING_PROVIDER=gemini hoặc EMBEDDING_PROVIDER=local nếu muốn chuyển đổi.
     """
-    provider = os.environ.get("EMBEDDING_PROVIDER", "local").strip().lower()
-    api_key = os.environ.get("GEMINI_API_KEY")
+    provider = os.environ.get("EMBEDDING_PROVIDER", "cloudflare").strip().lower()
+    cf_token = os.environ.get("CF_API_TOKEN", "").strip()
+    cf_account = (
+        os.environ.get("CF_ACCOUNT_ID") or os.environ.get("R2_ACCOUNT_ID") or ""
+    ).strip()
+    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+
+    if provider == "local":
+        return _local_embedder(os.environ.get("LOCAL_EMBEDDING_MODEL"))
 
     if provider == "gemini":
-        if api_key:
-            return _gemini_embedder(api_key, os.environ.get("GEMINI_EMBEDDING_MODEL"))
-        if HAS_LOCAL_EMBEDDER:
-            return _local_embedder(os.environ.get("LOCAL_EMBEDDING_MODEL"))
+        if gemini_key:
+            return _gemini_embedder(gemini_key, os.environ.get("GEMINI_EMBEDDING_MODEL"))
+        if cf_token and cf_account:
+            return _cloudflare_embedder(cf_token, cf_account, os.environ.get("CF_EMBEDDING_MODEL"))
     else:
-        if HAS_LOCAL_EMBEDDER:
-            return _local_embedder(os.environ.get("LOCAL_EMBEDDING_MODEL"))
-        if api_key:
-            return _gemini_embedder(api_key, os.environ.get("GEMINI_EMBEDDING_MODEL"))
+        if cf_token and cf_account:
+            return _cloudflare_embedder(cf_token, cf_account, os.environ.get("CF_EMBEDDING_MODEL"))
+        if gemini_key:
+            return _gemini_embedder(gemini_key, os.environ.get("GEMINI_EMBEDDING_MODEL"))
 
     raise RuntimeError(
-        "Không thể khởi tạo Embedder: Vui lòng cài đặt sentence-transformers để dùng LocalEmbedder "
-        "hoặc cấu hình GEMINI_API_KEY trong file .env."
+        "Không thể khởi tạo Embedder: Vui lòng cấu hình CF_API_TOKEN + CF_ACCOUNT_ID "
+        "(hoặc GEMINI_API_KEY) trong file .env."
     )
 
 
@@ -141,23 +149,67 @@ class CourseRAG:
         with index_store.index_lock(course_id):
             return self._index_course(course_id, db)
 
+    def _load_reusable_chunks(
+        self, course_id: int, current_embed_id: str
+    ) -> dict[int, list[tuple[str, str, dict, list[float]]]]:
+        """
+        Tái sử dụng các chunk & vector của những tài liệu đã index trước đó nếu cùng mô hình embedding,
+        giúp khi upload thêm file mới không phải gửi lại toàn bộ các file cũ lên Gemini (tránh chạm trần 30K TPM).
+        """
+        bm25 = index_store.load_bm25(course_id)
+        if bm25 is None or bm25.embed_model != current_embed_id:
+            return {}
+        try:
+            old_store = index_store.open_vector_store(course_id, bm25)
+            ids, embeddings, documents, metadatas = old_store.get_all_with_embeddings()
+        except Exception:
+            return {}
+        if not ids or len(embeddings) != len(ids):
+            return {}
+
+        by_doc: dict[int, list[tuple[str, str, dict, list[float]]]] = {}
+        for cid, emb, doc, meta in zip(ids, embeddings, documents, metadatas):
+            doc_id = meta.get("document_id")
+            if doc_id is None:
+                return {}
+            by_doc.setdefault(int(doc_id), []).append((cid, doc, meta, emb))
+        return by_doc
+
     def _index_course(self, course_id: int, db: Session) -> dict[str, Any]:
         rows = db.execute(
-            select(Document.document_id, Document.filename, Document.filepath)
+            select(Document.document_id, Document.filename, Document.filepath, Document.status)
             .where(Document.course_id == course_id)
             .order_by(Document.document_id)
         ).all()
         db.close()
+
+        current_embed_id = _embedder_id(self.embedder) if rows else ""
+        has_pending_docs = any(status != "indexed" for _, _, _, status in rows)
+        reusable_by_doc = (
+            self._load_reusable_chunks(course_id, current_embed_id) if has_pending_docs else {}
+        )
 
         loader = Loader()
         splitter = Splitter(chunk_size=500, chunk_overlap=50)
         all_chunks: list[str] = []
         all_ids: list[str] = []
         all_metadatas: list[dict] = []
+        all_embeddings: list[list[float] | None] = []
+        new_chunk_indices: list[int] = []
         readable_ids: list[int] = []
         failed: dict[int, str] = {}
 
-        for document_id, filename, filepath in rows:
+        for document_id, filename, filepath, status in rows:
+            cached_entries = reusable_by_doc.get(document_id) if status == "indexed" else None
+            if cached_entries:
+                readable_ids.append(document_id)
+                for cid, chunk, meta, emb in cached_entries:
+                    all_ids.append(cid)
+                    all_chunks.append(chunk)
+                    all_metadatas.append(meta)
+                    all_embeddings.append(emb)
+                continue
+
             text = self._read_document(loader, filepath)
             chunks = [c.strip() for c in splitter.chunk_text(text) if c.strip()] if text else []
             if not chunks:
@@ -165,6 +217,7 @@ class CourseRAG:
                 continue
             readable_ids.append(document_id)
             for idx, chunk in enumerate(chunks):
+                new_chunk_indices.append(len(all_chunks))
                 all_chunks.append(chunk)
                 # Theo document_id, vì một khóa học có thể có nhiều file trùng tên
                 all_ids.append(f"course_{course_id}_doc_{document_id}_{idx}")
@@ -175,16 +228,31 @@ class CourseRAG:
                     "document_id": document_id,
                     "chunk_index": idx,
                 })
+                all_embeddings.append(None)
 
         new_store: ChromaVectorStore | None = None
         collection_name = f"course_{course_id}_{uuid4().hex[:12]}"
         try:
             if all_chunks:
-                embeddings = self.embedder.embed(all_chunks, input_type="document")
-                if len(embeddings) != len(all_chunks):
-                    raise RuntimeError("Số embedding trả về không khớp số đoạn văn bản")
+                if new_chunk_indices:
+                    new_texts = [all_chunks[i] for i in new_chunk_indices]
+                    new_embeddings = self.embedder.embed(new_texts, input_type="document")
+                    if len(new_embeddings) != len(new_texts):
+                        raise RuntimeError("Số embedding trả về không khớp số đoạn văn bản")
+                    for pos, emb in zip(new_chunk_indices, new_embeddings):
+                        all_embeddings[pos] = emb
+
+                embeddings: list[list[float]] = [emb for emb in all_embeddings if emb is not None]
+                expected_dim = getattr(self.embedder, "dimension", None) or len(embeddings[0])
+                if len(embeddings[0]) != expected_dim:
+                    raise RuntimeError(
+                        f"Kích thước vector ({len(embeddings[0])}) không khớp cấu hình ({expected_dim})"
+                    )
                 new_store = ChromaVectorStore(
-                    index_store.CHROMA_DIR, collection_name, create=True
+                    index_store.CHROMA_DIR,
+                    collection_name,
+                    create=True,
+                    dimension=expected_dim,
                 )
                 new_store.add(
                     ids=all_ids,
@@ -224,6 +292,7 @@ class CourseRAG:
                         metadatas=[all_metadatas[i] for i in kept],
                     )
                     bm25_store.collection_name = collection_name
+                    bm25_store.embed_model = current_embed_id
                     index_store.publish(course_id, bm25_store)
                 else:
                     index_store.drop_index(course_id)
@@ -307,12 +376,23 @@ class CourseRAG:
         return question
 
     def _retrieve(self, course_id: int, query: str, top_k: int) -> list[tuple[str, dict]]:
-        # Gọi Gemini trước khi mở chỉ mục, để khoảng thời gian dùng chỉ mục là ngắn nhất
+        current_embed_id = _embedder_id(self.embedder)
+        # Gọi API embedding trước khi mở chỉ mục, để khoảng thời gian dùng chỉ mục là ngắn nhất
         query_embedding = self.embedder.embed([query], input_type="query")[0]
 
         bm25_store: BM25Store | None = None
         for _ in range(5):
             bm25_store = index_store.load_bm25(course_id)
+            if (
+                bm25_store is not None
+                and bm25_store.embed_model is not None
+                and bm25_store.embed_model != current_embed_id
+            ):
+                logger.warning(
+                    "Khóa học %s được index bằng %s (hiện tại là %s); tạm dùng BM25 (vui lòng bấm Index lại).",
+                    course_id, bm25_store.embed_model, current_embed_id,
+                )
+                return bm25_store.query(query, top_k)
             try:
                 chroma_store = index_store.open_vector_store(course_id, bm25_store)
                 retriever = VectorRetriever(self.embedder, chroma_store, query_embedding)

@@ -21,8 +21,9 @@ class BM25Store:
         self.ids: list[str] = []
         self.documents: list[str] = []
         self.metadatas: list[dict] = []
-        # Collection Chroma đi cùng chỉ mục BM25 này (None với file do phiên bản cũ tạo)
+        # Collection Chroma và định danh model embedding đi cùng chỉ mục BM25 này
         self.collection_name: str | None = None
+        self.embed_model: str | None = None
 
     def build(self, ids: list[str], documents: list[str], metadatas: list[dict]):
         self.ids = ids
@@ -54,6 +55,7 @@ class BM25Store:
             "documents": self.documents,
             "metadatas": self.metadatas,
             "collection": self.collection_name,
+            "embed_model": self.embed_model,
         })
         temp_path = file_path.with_name(f"{file_path.name}.{uuid4().hex}.tmp")
         try:
@@ -71,6 +73,7 @@ class BM25Store:
             return False
         data = pickle.loads(payload)
         self.collection_name = data.get("collection")
+        self.embed_model = data.get("embed_model")
         self.build(data.get("ids", []), data.get("documents", []), data.get("metadatas", []))
         return True
 

@@ -525,35 +525,115 @@ def test_embedder_batches_and_backs_off_on_429(monkeypatch):
     assert waits == [2.0, 4.0]  # chờ tăng dần, không có sleep cố định giữa các batch
 
 
-def test_default_embedder_prefers_local_qwen_even_when_gemini_key_is_set(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+def test_default_embedder_prefers_cloudflare_bge_m3_by_default(monkeypatch):
+    monkeypatch.setenv("CF_API_TOKEN", "cfut_test")
+    monkeypatch.setenv("CF_ACCOUNT_ID", "acc_123")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini_test")
     monkeypatch.delenv("EMBEDDING_PROVIDER", raising=False)
-    rag_module._local_embedder.cache_clear()
+    rag_module._cloudflare_embedder.cache_clear()
     rag_module._gemini_embedder.cache_clear()
 
     created = []
 
-    class DummyLocal:
-        def __init__(self, model=None):
-            created.append(("local", model))
+    class DummyCF:
+        dimension = 1024
 
-    monkeypatch.setattr(rag_module, "HAS_LOCAL_EMBEDDER", True)
-    monkeypatch.setattr(rag_module, "LocalEmbedder", DummyLocal)
+        def __init__(self, model_name=None, api_token=None, account_id=None):
+            created.append(("cloudflare", model_name, api_token, account_id))
+
+    class DummyGemini:
+        def __init__(self):
+            created.append(("gemini", None, None, None))
+
+    monkeypatch.setattr(rag_module, "CloudflareEmbedder", DummyCF)
+    monkeypatch.setattr(rag_module, "GeminiEmbedder", DummyGemini)
+
     embedder = rag_module.get_default_embedder()
-    assert isinstance(embedder, DummyLocal)
-    assert created == [("local", os.environ.get("LOCAL_EMBEDDING_MODEL"))]
+    assert isinstance(embedder, DummyCF)
+    assert created == [
+        ("cloudflare", os.environ.get("CF_EMBEDDING_MODEL"), "cfut_test", "acc_123")
+    ]
 
     # Khi đặt EMBEDDING_PROVIDER=gemini thì chuyển sang GeminiEmbedder
     monkeypatch.setenv("EMBEDDING_PROVIDER", "gemini")
-    class DummyGemini:
-        def __init__(self):
-            created.append(("gemini", None))
+    assert isinstance(rag_module.get_default_embedder(), DummyGemini)
 
-    monkeypatch.setattr(rag_module, "GeminiEmbedder", DummyGemini)
-    embedder2 = rag_module.get_default_embedder()
-    assert isinstance(embedder2, DummyGemini)
-    rag_module._local_embedder.cache_clear()
+    rag_module._cloudflare_embedder.cache_clear()
     rag_module._gemini_embedder.cache_clear()
+
+
+def test_cloudflare_bge_m3_embedder_and_collection_size_1024(env, monkeypatch):
+    import json
+    import httpx
+    from app.rag.embedders import cloudflare as cf_module
+
+    monkeypatch.setenv("CF_API_TOKEN", "cfut_test")
+    monkeypatch.setenv("CF_ACCOUNT_ID", "acc_123")
+    monkeypatch.delenv("CF_EMBEDDING_MODEL", raising=False)
+
+    seen_urls = []
+    seen_payloads = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        body = json.loads(request.content.decode())
+        seen_payloads.append(body)
+        data = [[0.01 * (idx + 1)] * 1024 for idx in range(len(body["text"]))]
+        return httpx.Response(200, json={"success": True, "result": {"shape": [len(data), 1024], "data": data}})
+
+    cf_embedder = cf_module.CloudflareEmbedder()
+    cf_embedder.client = httpx.Client(
+        base_url="https://api.cloudflare.com/client/v4",
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert cf_embedder.model_name == "@cf/baai/bge-m3"
+    assert cf_embedder.dimension == 1024
+
+    course_id = env.course()
+    env.add(course_id, "doc.txt", b"NOI DUNG KHOA HOC BGE M3")
+    env.index(course_id, cf_embedder)
+
+    assert seen_urls == ["https://api.cloudflare.com/client/v4/accounts/acc_123/ai/run/@cf/baai/bge-m3"]
+    assert seen_payloads[0] == {"text": ["NOI DUNG KHOA HOC BGE M3"], "truncate_inputs": True}
+
+    bm25 = index_store.load_bm25(course_id)
+    assert bm25 is not None and bm25.embed_model == "cloudflare:@cf/baai/bge-m3"
+    store = index_store.open_vector_store(course_id, bm25)
+    assert store.collection.metadata.get("dimension") == 1024
+    assert "NOI DUNG KHOA HOC BGE M3" in CourseRAG(cf_embedder).ask(course_id, "BGE M3")["answer"]
+
+
+def test_embedder_parses_retry_delay_on_resource_exhausted(monkeypatch):
+    from types import SimpleNamespace
+    from google.genai import errors
+    from app.rag.embedders import gemini as embedder_module
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    waits = []
+    monkeypatch.setattr(embedder_module.time, "sleep", waits.append)
+    embedder = embedder_module.GeminiEmbedder()
+
+    attempts = [0]
+
+    def embed_content(model, contents, config=None):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise errors.ClientError(
+                429,
+                {
+                    "error": {
+                        "code": 429,
+                        "message": "Quota exceeded. Please retry in 42.5s.",
+                        "status": "RESOURCE_EXHAUSTED",
+                    }
+                },
+            )
+        return SimpleNamespace(embeddings=[SimpleNamespace(values=[1.0]) for _ in contents])
+
+    embedder.client = SimpleNamespace(models=SimpleNamespace(embed_content=embed_content))
+    assert embedder.embed(["xin chao"]) == [[1.0]]
+    assert waits == [43.5]
 
 
 def test_local_embedder_qwen3_uses_query_prompt_and_normalizes(monkeypatch):

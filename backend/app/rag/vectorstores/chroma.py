@@ -22,23 +22,47 @@ def get_chroma_client(db_dir: str | Path):
         return _clients[key]
 
 
+DEFAULT_VECTOR_SIZE = 1024
+
+
 class ChromaVectorStore(BaseVectorStore):
-    def __init__(self, db_dir: str | Path, collection_name: str, create: bool = False):
+    def __init__(
+        self,
+        db_dir: str | Path,
+        collection_name: str,
+        create: bool = False,
+        dimension: int = DEFAULT_VECTOR_SIZE,
+    ):
         """
-        create=True: tạo collection mới.
+        create=True: tạo collection mới với cấu hình cosine và kích thước vector (mặc định size=1024).
         create=False: mở collection đã có, ném NotFoundError nếu không tồn tại.
         """
         self.client = get_chroma_client(db_dir)
         if create:
             self.collection = self.client.create_collection(
                 collection_name,
-                metadata={"hnsw:space": "cosine"},
+                metadata={"hnsw:space": "cosine", "dimension": int(dimension)},
             )
         else:
             self.collection = self.client.get_collection(collection_name)
 
     def add(self, ids: list[str], embeddings: list[list[float]], documents: list[str], metadatas: list[dict]) -> None:
         self.collection.add(ids=ids, embeddings=embeddings, documents=documents, metadatas=metadatas)
+
+    def get_all_with_embeddings(self) -> tuple[list[str], list[list[float]], list[str], list[dict]]:
+        """Lấy toàn bộ (ids, embeddings, documents, metadatas) đã có trong collection để tái sử dụng khi index bổ sung."""
+        data = self.collection.get(include=["embeddings", "documents", "metadatas"])
+        ids = list(data.get("ids") or [])
+        if not ids:
+            return [], [], [], []
+        raw_embeddings = data.get("embeddings")
+        embeddings = [
+            emb.tolist() if hasattr(emb, "tolist") else list(emb)
+            for emb in (raw_embeddings if raw_embeddings is not None else [])
+        ]
+        documents = list(data.get("documents") or [])
+        metadatas = [dict(m or {}) for m in (data.get("metadatas") or [])]
+        return ids, embeddings, documents, metadatas
 
     def query(self, query_embedding: list[float], top_k: int) -> list[tuple[str, dict]]:
         count = self.collection.count()
