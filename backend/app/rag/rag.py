@@ -21,7 +21,7 @@ from app.rag.retrievers.bm25store import BM25Store
 from app.rag.splitter import Splitter
 from app.rag.vectorstores.chroma import ChromaVectorStore, delete_collection
 from app.models.document import Document
-from app.storage import download_from_r2, is_r2_configured
+from app.storage import clear_r2_cache, download_from_r2, get_r2_cache_path, is_r2_configured
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +117,9 @@ class CourseRAG:
             if not is_r2_configured():
                 # Lỗi cấu hình server, không phải file hỏng: dừng lại, giữ nguyên chỉ mục và trạng thái
                 raise RuntimeError("Tài liệu được lưu trên R2 nhưng server chưa cấu hình R2.")
+            cached_path = get_r2_cache_path(filepath)
+            if cached_path is not None:
+                return self._parse_file(loader, cached_path)
             try:
                 content = download_from_r2(filepath)
             except FileNotFoundError:
@@ -182,6 +185,7 @@ class CourseRAG:
             .order_by(Document.document_id)
         ).all()
         db.close()
+        filepath_by_doc = {doc_id: fp for doc_id, _, fp, _ in rows}
 
         current_embed_id = _embedder_id(self.embedder) if rows else ""
         has_pending_docs = any(status != "indexed" for _, _, _, status in rows)
@@ -298,6 +302,11 @@ class CourseRAG:
                     index_store.drop_index(course_id)
                 new_store = None  # đã được công bố hoặc đã dọn
                 db.commit()
+
+            for doc_id in (*readable_ids, *failed):
+                fp = filepath_by_doc.get(doc_id, "")
+                if fp.startswith("courses/"):
+                    clear_r2_cache(fp)
         except Exception:
             db.rollback()
             if new_store is not None:

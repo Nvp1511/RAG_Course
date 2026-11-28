@@ -16,6 +16,25 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+# PDF lớn đọc bằng pdfplumber/pdfminer (MarkItDown) rất chậm; vượt ngưỡng này ưu tiên pypdf trực tiếp.
+DEFAULT_PDF_MARKITDOWN_MAX_BYTES = 1_500_000
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return max(0, int(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+
+def _describe_slide_images_enabled() -> bool:
+    return os.environ.get("DESCRIBE_SLIDE_IMAGES", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
 
 @lru_cache(maxsize=2)
 def _gemini_openai_client(api_key: str) -> Any:
@@ -26,35 +45,50 @@ def _gemini_openai_client(api_key: str) -> Any:
     )
 
 
+@lru_cache(maxsize=1)
 def _get_markitdown_instance() -> Any:
+    """Dùng chung một MarkItDown cơ bản (không gắn LLM) cho tài liệu văn bản/slide/bảng tính."""
     if not HAS_MARKITDOWN:
         return None
-
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if api_key:
-        try:
-            return MarkItDown(
-                llm_client=_gemini_openai_client(api_key),
-                llm_model="gemini-2.5-flash",
-                llm_prompt="Mô tả chi tiết nội dung, văn bản, bảng biểu hoặc sơ đồ trong hình ảnh này bằng tiếng Việt.",
-            )
-        except Exception as err:
-            logger.warning("Không thể khởi tạo MarkItDown với Gemini LLM client: %s. Dùng chế độ mặc định.", err)
-
     return MarkItDown()
+
+
+@lru_cache(maxsize=2)
+def _get_vision_markitdown_instance(api_key: str) -> Any:
+    """MarkItDown có gắn Gemini Vision dành riêng cho file ảnh (hoặc slide khi bật cấu hình)."""
+    if not HAS_MARKITDOWN:
+        return None
+    try:
+        return MarkItDown(
+            llm_client=_gemini_openai_client(api_key),
+            llm_model="gemini-2.5-flash",
+            llm_prompt="Mô tả chi tiết nội dung, văn bản, bảng biểu hoặc sơ đồ trong hình ảnh này bằng tiếng Việt.",
+        )
+    except Exception as err:
+        logger.warning("Không thể khởi tạo MarkItDown với Gemini LLM client: %s. Dùng chế độ mặc định.", err)
+        return _get_markitdown_instance()
 
 
 class Loader:
     def __init__(self):
         self.md = _get_markitdown_instance()
+        api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+        self.md_vision = (
+            _get_vision_markitdown_instance(api_key)
+            if self.md is not None and api_key
+            else self.md
+        )
 
     def read_pdf(self, path: Path) -> str:
-        """Đọc PDF bằng MarkItDown (có trích xuất bảng), nếu lỗi/thiếu thư viện phụ thuộc thì fallback sang pypdf."""
-        if self.md:
+        """
+        PDF vừa/nhỏ: đọc bằng MarkItDown để trích xuất bảng; nếu file rỗng lớp chữ thì không đọc lại bằng pypdf.
+        PDF lớn hoặc khi MarkItDown lỗi/tắt: đọc thẳng một lượt bằng pypdf để tránh nghẽn CPU.
+        """
+        max_bytes = _int_env("PDF_MARKITDOWN_MAX_BYTES", DEFAULT_PDF_MARKITDOWN_MAX_BYTES)
+        if self.md is not None and path.stat().st_size <= max_bytes:
             try:
                 res = self.md.convert(str(path))
-                if res.text_content and res.text_content.strip():
-                    return res.text_content
+                return res.text_content or ""
             except Exception as err:
                 logger.info("MarkItDown không thể đọc file PDF %s (%s). Dùng fallback pypdf.", path.name, err)
 
@@ -109,9 +143,10 @@ class Loader:
 
     def read_image(self, path: Path) -> str:
         """Đọc hình ảnh (.png, .jpg, .jpeg) bằng MarkItDown kết hợp Gemini Vision."""
-        if self.md:
+        converter = self.md_vision or self.md
+        if converter:
             try:
-                res = self.md.convert(str(path))
+                res = converter.convert(str(path))
                 if res.text_content and res.text_content.strip():
                     return res.text_content
             except Exception as err:
@@ -119,10 +154,12 @@ class Loader:
         return ""
 
     def read_general(self, path: Path) -> str:
-        """Đọc các định dạng phong phú khác như .pptx, .xlsx qua MarkItDown."""
-        if self.md:
+        """Đọc các định dạng phong phú khác như .pptx, .xlsx qua MarkItDown (mặc định không gọi LLM cho từng ảnh trong slide)."""
+        use_vision = path.suffix.lower() == ".pptx" and _describe_slide_images_enabled()
+        converter = (self.md_vision if use_vision else self.md) or self.md
+        if converter:
             try:
-                res = self.md.convert(str(path))
+                res = converter.convert(str(path))
                 if res.text_content and res.text_content.strip():
                     return res.text_content
             except Exception as err:

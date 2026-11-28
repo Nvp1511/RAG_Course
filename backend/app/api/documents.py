@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.api.auth import get_current_user
 from app.api.courses import get_owned_course
+from app.api.qa import clear_doc_index_errors, get_doc_index_error
 from app.database import get_db
 from app.models.course import Course
 from app.models.document import Document
@@ -21,6 +22,7 @@ from app.storage import (
     download_from_r2,
     is_r2_configured,
     upload_to_r2,
+    write_r2_cache,
 )
 
 router = APIRouter(prefix="/courses", tags=["documents"])
@@ -102,6 +104,7 @@ def upload_file(
             content,
             file.content_type or "application/octet-stream",
         )
+        write_r2_cache(object_key, content)
         filepath = object_key
     else:
         course_dir = UPLOAD_DIR / "courses" / str(course_id)
@@ -135,6 +138,9 @@ def list_files(
         .where(Document.course_id == course_id)
         .order_by(Document.document_id)
     ).all()
+    for doc in files:
+        if doc.status == "failed":
+            doc.error = get_doc_index_error(doc.document_id)
     return files
 
 
@@ -188,5 +194,6 @@ def delete_file(
         db.delete(document)
         db.commit()
 
+    clear_doc_index_errors([file_id])
     delete_stored_file(filepath)
     return {"message": "File deleted and search index updated"}

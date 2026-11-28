@@ -12,3 +12,4 @@ class DocumentResponse(BaseModel):
     filepath: str
     status: str
     upload_at: datetime
+    error: str | None = None

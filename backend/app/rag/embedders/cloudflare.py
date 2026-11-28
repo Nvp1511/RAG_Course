@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 import time
@@ -12,8 +13,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_CF_MODEL = "@cf/baai/bge-m3"
 DEFAULT_CF_BASE_URL = "https://api.cloudflare.com/client/v4"
 EMBEDDING_DIMENSION = 1024
-# Workers AI cho phép tối đa 100 đoạn văn mỗi mảng `text`; 32 đoạn/request giữ độ trễ thấp và an toàn.
-DEFAULT_BATCH_SIZE = 32
+# Workers AI cho phép tối đa 100 đoạn văn mỗi mảng `text`; 64 đoạn/request cân bằng tốc độ và độ trễ.
+DEFAULT_BATCH_SIZE = 64
+DEFAULT_CONCURRENCY = 4
+MAX_CONCURRENCY = 8
 MAX_BATCH_CHARS = 60_000
 MAX_RETRIES = 5
 BASE_BACKOFF_SECONDS = 2.0
@@ -48,7 +51,11 @@ def _build_batches(texts: list[str], max_items: int, max_chars: int = MAX_BATCH_
 @lru_cache(maxsize=2)
 def get_cf_http_client(base_url: str) -> httpx.Client:
     """Dùng chung kết nối HTTP keep-alive tới Cloudflare Workers AI cho toàn tiến trình."""
-    return httpx.Client(base_url=base_url, timeout=60.0)
+    return httpx.Client(
+        base_url=base_url,
+        timeout=60.0,
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+    )
 
 
 class CloudflareEmbedder(BaseEmbedder):
@@ -84,6 +91,7 @@ class CloudflareEmbedder(BaseEmbedder):
         self.dimension = EMBEDDING_DIMENSION
         self.embed_id = f"cloudflare:{self.model_name}"
         self.batch_size = min(100, _int_env("CF_EMBED_BATCH_SIZE", DEFAULT_BATCH_SIZE))
+        self.concurrency = min(MAX_CONCURRENCY, _int_env("CF_EMBED_CONCURRENCY", DEFAULT_CONCURRENCY))
         base_url = os.environ.get("CF_AI_BASE_URL", DEFAULT_CF_BASE_URL).rstrip("/")
         self.client = get_cf_http_client(base_url)
 
@@ -168,8 +176,14 @@ class CloudflareEmbedder(BaseEmbedder):
             return []
 
         batches = _build_batches(valid_texts, self.batch_size, MAX_BATCH_CHARS)
-        embeddings: list[list[float]] = []
-        for batch in batches:
-            embeddings.extend(self._embed_batch(batch))
-        return embeddings
+        if len(batches) == 1 or self.concurrency <= 1:
+            embeddings: list[list[float]] = []
+            for batch in batches:
+                embeddings.extend(self._embed_batch(batch))
+            return embeddings
+
+        workers = min(self.concurrency, len(batches))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            batch_results = list(pool.map(self._embed_batch, batches))
+        return [vec for batch_vecs in batch_results for vec in batch_vecs]
 

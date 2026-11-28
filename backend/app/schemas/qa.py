@@ -20,8 +20,9 @@ class AskResponse(BaseModel):
 
 
 class IndexResponse(BaseModel):
+    status: str = "indexing"
     course_id: int
-    total_documents: int
-    total_chunks: int
+    total_documents: int = 0
+    total_chunks: int = 0
     failed_files: list[str] = Field(default_factory=list)
-    message: str
+    message: str = "Đang chuẩn bị tài liệu khóa học."

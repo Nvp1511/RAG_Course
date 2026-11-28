@@ -43,7 +43,10 @@ app.dependency_overrides[get_db] = override_get_db
 @pytest.fixture(scope="module", autouse=True)
 def setup_database():
     Base.metadata.create_all(bind=test_engine)
-    yield
+    with patch("app.api.documents.is_r2_configured", return_value=False), patch(
+        "app.storage.is_r2_configured", return_value=False
+    ):
+        yield
     Base.metadata.drop_all(bind=test_engine)
     if os.path.exists(TEST_DB_FILE):
         try:
@@ -513,10 +516,12 @@ class TestQAFlow:
                 "answer": "FastAPI là một web framework hiệu năng cao.",
             }
 
-            # Test index
+            # Test index (chạy nền: trả 202 ngay và thực thi tác vụ nền trong TestClient)
             index_res = client.post(f"/api/courses/{course_id}/index", headers=headers)
-            assert index_res.status_code == 200
-            assert index_res.json()["total_chunks"] == 5
+            assert index_res.status_code == 202
+            assert index_res.json()["status"] == "indexing"
+            assert index_res.json()["course_id"] == course_id
+            instance.index_course.assert_called_once()
 
             # Test ask
             ask_res = client.post(

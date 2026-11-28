@@ -684,3 +684,310 @@ def test_dimension_mismatch_falls_back_to_bm25(env):
 
     answer = CourseRAG(DifferentDimEmbedder()).ask(course_id, "APPLE", top_k=4)["answer"]
     assert "APPLE" in answer
+
+
+# --- Kiểm thử luồng upload / index nền / tối ưu hiệu suất (UPLOAD_FIX_PLAN) ---
+
+
+def test_index_endpoint_runs_in_background_and_transitions_status(env):
+    from fastapi import BackgroundTasks
+    from app.api import qa as qa_api
+
+    course_id = env.course()
+    env.add(course_id, "ok.txt", b"GOOD CONTENT")
+    env.add(course_id, "bad.pdf", b"%PDF-1.4 garbage")
+
+    bg = BackgroundTasks()
+    with env.Session() as db:
+        user = db.get(User, env.user_id)
+        res = qa_api.index_course_documents(
+            course_id=course_id, background_tasks=bg, db=db, current_user=user
+        )
+
+    assert res.status == "indexing"
+    assert res.course_id == course_id
+    # Trước khi tác vụ nền chạy, các tài liệu chưa index đều mang trạng thái 'indexing'
+    assert env.statuses(course_id) == {"ok.txt": "indexing", "bad.pdf": "indexing"}
+    assert len(bg.tasks) == 1
+
+    for task in bg.tasks:
+        task.func(*task.args, **task.kwargs)
+
+    assert env.statuses(course_id) == {"ok.txt": "indexed", "bad.pdf": "failed"}
+    assert "GOOD CONTENT" in env.ask(course_id, "GOOD")
+
+
+def test_background_index_failure_marks_indexing_docs_failed_with_error(env, monkeypatch):
+    from fastapi import BackgroundTasks
+    from app.api import qa as qa_api
+
+    course_id = env.course()
+    env.add(course_id, "a.txt", b"APPLE")
+
+    bg = BackgroundTasks()
+    with env.Session() as db:
+        user = db.get(User, env.user_id)
+        qa_api.index_course_documents(
+            course_id=course_id, background_tasks=bg, db=db, current_user=user
+        )
+
+    # Tệp mới tải lên sau thời điểm bấm index nhưng chưa gọi /index thì vẫn là 'uploaded'
+    env.add(course_id, "later.txt", b"LATER")
+
+    class FailingRAG:
+        def index_course(self, course_id, db):
+            raise RuntimeError("429 RESOURCE_EXHAUSTED quota")
+
+    monkeypatch.setattr(qa_api, "CourseRAG", FailingRAG)
+    for task in bg.tasks:
+        task.func(*task.args, **task.kwargs)
+
+    assert env.statuses(course_id) == {"a.txt": "failed", "later.txt": "uploaded"}
+    listed = env.call(documents_api.list_files, course_id)
+    by_name = {d.filename: d for d in listed}
+    assert "429 RESOURCE_EXHAUSTED" in (by_name["a.txt"].error or "")
+    assert getattr(by_name["later.txt"], "error", None) is None
+
+
+def test_concurrent_index_requests_coalesce_and_rerun(env, monkeypatch):
+    from fastapi import BackgroundTasks
+    from app.api import qa as qa_api
+
+    course_id = env.course()
+    env.add(course_id, "first.txt", b"FIRST DOC")
+
+    bg1 = BackgroundTasks()
+    with env.Session() as db:
+        user = db.get(User, env.user_id)
+        qa_api.index_course_documents(
+            course_id=course_id, background_tasks=bg1, db=db, current_user=user
+        )
+    assert len(bg1.tasks) == 1
+
+    # Trong lúc lượt 1 đang chạy, người dùng tải thêm tệp thứ 2 và gọi /index lần nữa
+    real_rag = CourseRAG
+    second_triggered = [False]
+
+    class HookedRAG:
+        def index_course(self, course_id, db):
+            def on_doc():
+                if not second_triggered[0]:
+                    second_triggered[0] = True
+                    env.add(course_id, "second.txt", b"SECOND DOC")
+                    bg2 = BackgroundTasks()
+                    with env.Session() as db2:
+                        u2 = db2.get(User, env.user_id)
+                        qa_api.index_course_documents(
+                            course_id=course_id, background_tasks=bg2, db=db2, current_user=u2
+                        )
+                    # Không tạo thêm worker trùng lặp khi khóa học đang chạy index
+                    assert len(bg2.tasks) == 0
+
+            return real_rag(FakeEmbedder(on_doc)).index_course(course_id=course_id, db=db)
+
+    monkeypatch.setattr(qa_api, "CourseRAG", HookedRAG)
+    for task in bg1.tasks:
+        task.func(*task.args, **task.kwargs)
+
+    assert env.statuses(course_id) == {"first.txt": "indexed", "second.txt": "indexed"}
+    answer = env.ask(course_id, "DOC")
+    assert "FIRST DOC" in answer and "SECOND DOC" in answer
+
+
+def test_startup_resets_stuck_indexing_documents_to_uploaded(env):
+    from app.api import qa as qa_api
+
+    course_id = env.course()
+    d_indexing = env.add(course_id, "stuck.txt", b"A")
+    d_indexed = env.add(course_id, "done.txt", b"B")
+    d_failed = env.add(course_id, "broken.txt", b"C")
+    env.add(course_id, "fresh.txt", b"D")
+
+    with env.Session() as db:
+        db.get(Document, d_indexing).status = "indexing"
+        db.get(Document, d_indexed).status = "indexed"
+        db.get(Document, d_failed).status = "failed"
+        db.commit()
+
+    recovered = qa_api.reset_stuck_indexing_documents(env.Session)
+    assert recovered == 1
+    assert env.statuses(course_id) == {
+        "stuck.txt": "uploaded",
+        "done.txt": "indexed",
+        "broken.txt": "failed",
+        "fresh.txt": "uploaded",
+    }
+
+
+def test_r2_client_is_cached_and_refreshes_on_env_change(monkeypatch):
+    from app import storage
+
+    storage._build_r2_client.cache_clear()
+    monkeypatch.setattr(storage, "is_r2_configured", lambda: True)
+    monkeypatch.setenv("R2_ACCOUNT_ID", "acc1")
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "key1")
+    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "sec1")
+    monkeypatch.setenv("R2_BUCKET_NAME", "bucket1")
+    monkeypatch.setenv("R2_ENDPOINT_URL", "https://acc1.r2.cloudflarestorage.com")
+
+    calls = []
+
+    def fake_boto_client(service, **kwargs):
+        obj = object()
+        calls.append((service, kwargs["endpoint_url"], kwargs["aws_access_key_id"], obj))
+        return obj
+
+    monkeypatch.setattr(storage.boto3, "client", fake_boto_client)
+
+    c1 = storage.get_r2_client()
+    c2 = storage.get_r2_client()
+    assert c1 is c2
+    assert len(calls) == 1
+
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "key2")
+    c3 = storage.get_r2_client()
+    assert c3 is not c1
+    assert len(calls) == 2
+    storage._build_r2_client.cache_clear()
+
+
+def test_r2_upload_local_cache_avoids_redownload_and_cleans_up(env, monkeypatch, tmp_path):
+    import io
+    from fastapi import UploadFile
+    from app import storage
+
+    cache_dir = tmp_path / "r2_cache"
+    monkeypatch.setattr(storage, "R2_CACHE_DIR", cache_dir)
+    monkeypatch.setattr(storage, "is_r2_configured", lambda: True)
+    monkeypatch.setattr(documents_api, "is_r2_configured", lambda: True)
+    monkeypatch.setattr(rag_module, "is_r2_configured", lambda: True)
+
+    uploaded_keys = []
+    monkeypatch.setattr(
+        documents_api,
+        "upload_to_r2",
+        lambda key, content, ct: uploaded_keys.append(key) or key,
+    )
+
+    def forbid_download(key):
+        raise AssertionError(f"Không được tải lại từ R2 khi đã có cache local: {key}")
+
+    monkeypatch.setattr(rag_module, "download_from_r2", forbid_download)
+
+    course_id = env.course()
+    upload = UploadFile(file=io.BytesIO(b"NOI DUNG CACHE LOCAL R2"), filename="lesson.txt")
+    doc = env.call(documents_api.upload_file, course_id, upload)
+
+    assert len(uploaded_keys) == 1
+    cached_file = storage.get_r2_cache_path(doc.filepath)
+    assert cached_file is not None and cached_file.is_file()
+
+    env.index(course_id)
+    assert env.statuses(course_id) == {"lesson.txt": "indexed"}
+    assert "NOI DUNG CACHE LOCAL R2" in env.ask(course_id, "CACHE")
+    # Sau khi index xong phải dọn bản cache tạm
+    assert storage.get_r2_cache_path(doc.filepath) is None
+
+
+def test_loader_reuses_markitdown_and_skips_llm_for_pptx_by_default(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from app.rag import loader as loader_module
+
+    plain_md = SimpleNamespace(
+        calls=[],
+        convert=lambda p: plain_md.calls.append(p) or SimpleNamespace(text_content="PLAIN TEXT"),
+    )
+    vision_md = SimpleNamespace(
+        calls=[],
+        convert=lambda p: vision_md.calls.append(p) or SimpleNamespace(text_content="VISION TEXT"),
+    )
+
+    monkeypatch.setattr(loader_module, "_get_markitdown_instance", lambda: plain_md)
+    monkeypatch.setattr(loader_module, "_get_vision_markitdown_instance", lambda key: vision_md)
+    monkeypatch.setenv("GEMINI_API_KEY", "test_key")
+    monkeypatch.delenv("DESCRIBE_SLIDE_IMAGES", raising=False)
+
+    pptx_file = tmp_path / "slides.pptx"
+    pptx_file.write_bytes(b"PK\x03\x04dummy")
+    img_file = tmp_path / "diagram.png"
+    img_file.write_bytes(b"\x89PNG\r\n\x1a\ndummy")
+
+    loader = loader_module.Loader()
+    assert loader.load_file(pptx_file) == "PLAIN TEXT"
+    assert loader.load_file(img_file) == "VISION TEXT"
+    assert plain_md.calls == [str(pptx_file)]
+    assert vision_md.calls == [str(img_file)]
+
+    monkeypatch.setenv("DESCRIBE_SLIDE_IMAGES", "true")
+    assert loader.load_file(pptx_file) == "VISION TEXT"
+    assert vision_md.calls == [str(img_file), str(pptx_file)]
+
+
+def test_loader_pdf_fast_path_and_no_double_read_on_empty_scan(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from app.rag import loader as loader_module
+
+    md_calls = []
+    pypdf_calls = []
+
+    fake_md = SimpleNamespace(
+        convert=lambda p: md_calls.append(p) or SimpleNamespace(text_content=""),
+    )
+
+    class FakePdfReader:
+        def __init__(self, path):
+            pypdf_calls.append(str(path))
+            self.pages = [SimpleNamespace(extract_text=lambda: "PYPDF FAST TEXT")]
+
+    monkeypatch.setattr(loader_module, "_get_markitdown_instance", lambda: fake_md)
+    monkeypatch.setattr(loader_module, "PdfReader", FakePdfReader)
+    monkeypatch.setenv("PDF_MARKITDOWN_MAX_BYTES", "100")
+
+    # PDF nhỏ nhưng là bản scan rỗng: MarkItDown trả rỗng thì dừng luôn, không đọc lại lần 2 bằng pypdf
+    small_scan = tmp_path / "scan.pdf"
+    small_scan.write_bytes(b"%PDF-1.4 small")
+    loader = loader_module.Loader()
+    assert loader.load_file(small_scan) == ""
+    assert md_calls == [str(small_scan)]
+    assert pypdf_calls == []
+
+    # PDF lớn vượt ngưỡng: đi thẳng pypdf, không gọi MarkItDown
+    large_pdf = tmp_path / "large.pdf"
+    large_pdf.write_bytes(b"%PDF-1.4 " + b"x" * 200)
+    assert loader.load_file(large_pdf) == "PYPDF FAST TEXT"
+    assert md_calls == [str(small_scan)]
+    assert pypdf_calls == [str(large_pdf)]
+
+
+def test_cloudflare_embedder_runs_batches_concurrently_preserving_order(monkeypatch):
+    import time
+    from app.rag.embedders import cloudflare as cf_module
+
+    monkeypatch.setenv("CF_API_TOKEN", "cfut_test")
+    monkeypatch.setenv("CF_ACCOUNT_ID", "acc_123")
+    monkeypatch.setenv("CF_EMBED_BATCH_SIZE", "2")
+    monkeypatch.setenv("CF_EMBED_CONCURRENCY", "3")
+
+    embedder = cf_module.CloudflareEmbedder()
+    active_lock = threading.Lock()
+    in_flight = [0]
+    max_in_flight = [0]
+
+    def fake_embed_batch(batch):
+        with active_lock:
+            in_flight[0] += 1
+            max_in_flight[0] = max(max_in_flight[0], in_flight[0])
+        try:
+            # Batch đầu chậm hơn các batch sau để kiểm chứng thứ tự đầu ra không bị đảo
+            time.sleep(0.06 if batch[0] == "t0" else 0.01)
+            return [[float(int(item[1:]))] for item in batch]
+        finally:
+            with active_lock:
+                in_flight[0] -= 1
+
+    monkeypatch.setattr(embedder, "_embed_batch", fake_embed_batch)
+    texts = [f"t{i}" for i in range(6)]
+    vectors = embedder.embed(texts)
+
+    assert max_in_flight[0] >= 2
+    assert vectors == [[0.0], [1.0], [2.0], [3.0], [4.0], [5.0]]
