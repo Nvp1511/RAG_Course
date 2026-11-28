@@ -2,5 +2,6 @@ node_modules/
 dist/
 work/
 outputs/windows-app/
+outputs/installer/
 *.log
 .env
