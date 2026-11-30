@@ -21,7 +21,7 @@ import {
 import { api, type ApiDocument } from '../../lib/api';
 import { mapApiDocs, mapApiSessions, parseCitations } from '../../lib/mappers';
 
-export interface WorkspaceMemory { draft: string; selected: string[]; conversationId: string | null }
+export interface WorkspaceMemory { draft: string; conversationId: string | null }
 
 const SUGGESTIONS = ['Giải thích các khái niệm chính', 'Tóm tắt nội dung tài liệu', 'Cho tôi một ví dụ dễ hiểu'];
 const UPLOAD_CONCURRENCY = 3;
@@ -50,7 +50,6 @@ export function CourseWorkspacePage({
 }) {
   const courseIdNum = course.courseId;
   const saved = memory.get(course.id);
-  const [selected, setSelected] = useState(new Set<string>(saved?.selected || []));
   const [draft, setDraft] = useState(saved?.draft || '');
   const [conversationId, setConversationId] = useState<string | null>(saved?.conversationId || null);
   const [citation, setCitation] = useState<Citation | null>(null);
@@ -124,10 +123,10 @@ export function CourseWorkspacePage({
   const freshSession = useRef<string | null>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
-  const currentUi = useRef<WorkspaceMemory>({ draft, selected: [...selected], conversationId });
-  currentUi.current = { draft, selected: [...selected], conversationId };
+  const currentUi = useRef<WorkspaceMemory>({ draft, conversationId });
+  currentUi.current = { draft, conversationId };
 
-  // Ghi nhớ nháp, nguồn đã chọn và cuộc trò chuyện khi rời khỏi môn học
+  // Ghi nhớ nháp và cuộc trò chuyện đang mở khi rời khỏi môn học
   useEffect(() => () => { memory.set(course.id, currentUi.current); }, [course.id, memory]);
 
   // Tải tài liệu và danh sách cuộc trò chuyện của môn học
@@ -140,7 +139,7 @@ export function CourseWorkspacePage({
     api.listFiles(courseIdNum)
       .then(apiDocs => {
         if (!active) return;
-        applyApiDocs(apiDocs, !saved ? 'select-all' : 'preserve-and-add-new');
+        applyApiDocs(apiDocs);
         const orphanedUploaded = apiDocs.filter(
           d => d.status === 'uploaded' && !autoTriggeredUploaded.current.has(String(d.document_id)),
         );
@@ -201,7 +200,8 @@ export function CourseWorkspacePage({
   }, [conversationId, courseIdNum]);
 
   const documents = state.documents.filter(doc => doc.courseId === course.id);
-  const selectedDocuments = documents.filter(doc => selected.has(doc.id) && doc.status === 'ready');
+  // Không chọn từng tài liệu: mọi tài liệu đã sẵn sàng đều được dùng khi hỏi
+  const readyDocuments = documents.filter(doc => doc.status === 'ready');
   const hasUploading = documents.some(doc => doc.uploading);
   const hasProcessingDocs = documents.some(doc => !doc.uploading && doc.status === 'processing');
   const isBusyPreparing = indexingNow || hasProcessingDocs;
@@ -214,24 +214,8 @@ export function CourseWorkspacePage({
     update(s => ({ ...s, conversations: s.conversations.map(c => (c.id === id ? fn(c) : c)) }));
   }
 
-  /**
-   * select-all: chọn mọi tài liệu sẵn sàng (lần đầu mở môn chưa có bộ nhớ).
-   * preserve-and-add-new: giữ lựa chọn cũ của người dùng và tự tích chọn các tài liệu vừa chuyển sang sẵn sàng.
-   */
-  function applyApiDocs(
-    apiDocs: ApiDocument[],
-    mode: 'select-all' | 'preserve-and-add-new' = 'preserve-and-add-new',
-  ) {
+  function applyApiDocs(apiDocs: ApiDocument[]) {
     const mapped = mapApiDocs(apiDocs, course.id);
-    const readyIds = mapped.filter(d => d.status === 'ready').map(d => d.id);
-    const prevNonReadyIds = new Set(
-      stateRef.current.documents
-        .filter(d => d.courseId === course.id && !d.uploading && d.status !== 'ready')
-        .map(d => d.id),
-    );
-    const newlySelectedIds = readyIds.filter(
-      id => prevNonReadyIds.has(id) || trackedProcessingIds.current.has(id),
-    );
     for (const doc of mapped) {
       if (doc.status === 'processing') trackedProcessingIds.current.add(doc.id);
     }
@@ -243,17 +227,11 @@ export function CourseWorkspacePage({
         documents: [...s.documents.filter(d => d.courseId !== course.id), ...mapped, ...activeTemps],
       };
     });
-    setSelected(prev => {
-      if (mode === 'select-all') return new Set(readyIds);
-      const next = new Set(readyIds.filter(id => prev.has(id)));
-      for (const id of newlySelectedIds) next.add(id);
-      return next;
-    });
   }
 
-  async function reloadDocuments(mode: 'select-all' | 'preserve-and-add-new' = 'preserve-and-add-new') {
+  async function reloadDocuments() {
     try {
-      applyApiDocs(await api.listFiles(courseIdNum), mode);
+      applyApiDocs(await api.listFiles(courseIdNum));
     } catch (err) {
       console.warn('Backend listFiles error', err);
     }
@@ -281,7 +259,7 @@ export function CourseWorkspacePage({
         }
 
         const trackedSnapshot = new Set(trackedProcessingIds.current);
-        applyApiDocs(apiDocs, 'preserve-and-add-new');
+        applyApiDocs(apiDocs);
 
         const stillProcessing = apiDocs.some(d => d.status === 'uploaded' || d.status === 'indexing');
         if (!stillProcessing && uploadingCount.current === 0) {
@@ -432,7 +410,7 @@ export function CourseWorkspacePage({
       notify([...parts, ...notices].filter(Boolean).join(' '), res.failed_files?.length || notices.length ? 'error' : undefined);
       if (res.status && res.status !== 'indexing') {
         setIndexingNow(false);
-        await reloadDocuments('preserve-and-add-new');
+        await reloadDocuments();
       }
     } catch (err) {
       const status = (err as { status?: number }).status;
@@ -447,12 +425,12 @@ export function CourseWorkspacePage({
       trackedProcessingIds.current.clear();
       const reason = err instanceof Error ? friendlyIndexMessage(err.message) : 'Lỗi không xác định.';
       notify([prefix, `Chưa chuẩn bị xong tài liệu: ${reason}`, ...notices].filter(Boolean).join(' '), 'error');
-      await reloadDocuments('preserve-and-add-new');
+      await reloadDocuments();
     }
   }
 
   async function send(question: string, retry = false) {
-    if (sending.current || !selectedDocuments.length || !question.trim()) return;
+    if (sending.current || !readyDocuments.length || !question.trim()) return;
     const last = active?.messages.at(-1);
     if (retry && last?.role !== 'user' && !last?.failed) return;
     sending.current = true;
@@ -489,7 +467,7 @@ export function CourseWorkspacePage({
         Number(currentChatId),
         question,
         4,
-        selectedDocuments.map(d => d.documentId),
+        readyDocuments.map(d => d.documentId),
       );
       const assistantText = res.assistant_message.content;
       const assistantMsg: Message = {
@@ -517,7 +495,6 @@ export function CourseWorkspacePage({
     try {
       await api.deleteFile(target.documentId);
       update(s => ({ ...s, documents: s.documents.filter(d => d.id !== target.id) }));
-      setSelected(prev => new Set([...prev].filter(id => id !== target.id)));
       if (citation?.documentId === target.id) setCitation(null);
       notify('Đã xóa tài liệu khỏi máy chủ.');
     } catch (err) {
@@ -659,7 +636,7 @@ export function CourseWorkspacePage({
           messages={active?.messages || []}
           draft={draft}
           setDraft={setDraft}
-          selectedCount={selectedDocuments.length}
+          readyCount={readyDocuments.length}
           pending={pending}
           onSend={send}
           onRetry={() => send(active?.messages.filter(message => message.role === 'user').at(-1)?.content || '', true)}
@@ -673,8 +650,6 @@ export function CourseWorkspacePage({
         {rightPanelVisible && (
           <SourceList
             documents={documents}
-            selected={new Set(selectedDocuments.map(d => d.id))}
-            onSelect={setSelected}
             onUpload={upload}
             onView={viewDocument}
             onDelete={setDeleting}
