@@ -3,7 +3,9 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.api.auth import get_current_user
 from app.api.courses import get_owned_course
@@ -119,21 +121,31 @@ def send_chat_message(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    chat = get_owned_chat(chat_id, course_id, current_user.id, db)
+    user_id = current_user.id
+    chat = get_owned_chat(chat_id, course_id, user_id, db)
 
-    user_message = ChatMessage(
-        session_id=chat.id,
-        role="user",
-        content=data.question,
-    )
-    db.add(user_message)
-    db.commit()
-    db.refresh(user_message)
+    # Lấy lịch sử hội thoại gần nhất trước câu hỏi này (tối đa 6 tin nhắn gần nhất)
+    recent_messages = db.scalars(
+        select(ChatMessage)
+        .where(ChatMessage.session_id == chat.id)
+        .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+        .limit(6)
+    ).all()
+    chat_history = [
+        {"role": msg.role, "content": msg.content}
+        for msg in reversed(recent_messages)
+    ]
+
+    asked_at = datetime.now(timezone.utc)
+
+    
+    db.close()
 
     try:
         result = CourseRAG().ask(
             course_id=course_id,
             question=data.question,
+            chat_history=chat_history,
             top_k=data.top_k,
         )
         answer = result.get("answer")
@@ -152,14 +164,32 @@ def send_chat_message(
             detail="Không thể xử lý câu hỏi lúc này",
         ) from err
 
+    # Cuộc trò chuyện có thể đã bị xóa trong lúc chờ câu trả lời
+    chat = get_owned_chat(chat_id, course_id, user_id, db)
+    user_message = ChatMessage(
+        session_id=chat.id,
+        role="user",
+        content=data.question,
+        created_at=asked_at,
+    )
     assistant_message = ChatMessage(
         session_id=chat.id,
         role="assistant",
         content=answer,
     )
+    if chat.title == "Cuộc trò chuyện mới":
+        clean_title = data.question.strip().replace("\n", " ")
+        chat.title = clean_title[:40] + ("..." if len(clean_title) > 40 else "")
     chat.updated_at = datetime.now(timezone.utc)
+    db.add(user_message)
+    db.flush()  # user_message nhận id nhỏ hơn assistant_message
     db.add(assistant_message)
-    db.commit()
+    try:
+        db.commit()
+    except (IntegrityError, StaleDataError) as err:
+        db.rollback()
+        raise HTTPException(status_code=404, detail="Chat session not found") from err
+    db.refresh(user_message)
     db.refresh(assistant_message)
 
     return SendMessageResponse(

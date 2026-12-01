@@ -2,7 +2,7 @@
 
 Giao diện học tập tiếng Việt kết nối backend FastAPI: **đăng nhập → danh sách môn học → workspace: lịch sử chat (trái) / trò chuyện (giữa) / nguồn tài liệu & PDF (phải)**. Bố cục lấy cảm hứng từ NotebookLM, dùng nhận diện riêng; giao diện workspace lấy từ bản thiết kế 1.1.6 (`E:\dưan`), đã bỏ phần demo.
 
-Frontend **chỉ chạy với backend thật** (không còn chế độ demo/offline). Backend phải chạy ở `http://127.0.0.1:8000`.
+Frontend **chỉ chạy với backend thật** (không còn chế độ demo/offline). Mặc định gọi backend đã deploy `https://api.doicanh.tech` (cả web lẫn app đóng gói). Muốn dùng backend ở máy thì đặt `VITE_API_BASE_URL=http://127.0.0.1:8000` khi chạy `pnpm dev`.
 
 ## Chạy
 
@@ -24,7 +24,7 @@ pnpm start                               # cửa sổ desktop (tự mở Vite n�
 - Đăng ký (xác thực OTP qua email), đăng nhập, quên/đặt lại mật khẩu, tự khôi phục phiên, tự về màn đăng nhập khi token hết hạn.
 - Môn học: tạo, sửa, xóa, tìm kiếm, sắp xếp, xem lưới/danh sách; thẻ môn hiện số tài liệu và số cuộc trò chuyện; màu và biểu tượng lưu trên thiết bị theo từng tài khoản (backend không lưu).
 - Nguồn tài liệu: thêm PDF/DOCX/TXT/MD (tối đa 10 tệp/lần, 40 MB/tệp) qua hộp chọn hoặc kéo thả; tải lên rồi index (ChromaDB + BM25) trên máy chủ; trạng thái Đã index / Đang index / Chưa index / Không đọc được; nút **Index lại**; xóa tài liệu.
-- Chỉ tài liệu đã index mới chọn được để hỏi; câu hỏi chỉ tìm trong các tài liệu đang chọn.
+- Câu hỏi tìm trong mọi tài liệu đã index của môn học (không cần chọn từng tài liệu).
 - Chat với Gemini: bấm gợi ý là hỏi luôn, trạng thái đang trả lời/lỗi kèm nút thử lại, sao chép; nguồn được trích từ `[Nguồn: ...]` trong câu trả lời.
 - Lịch sử chat ở cột trái, nhóm theo Hôm nay / Hôm qua / 7 ngày qua / Trước đó; chat mới; xóa cuộc trò chuyện (có xác nhận).
 - Xem trước PDF từ máy chủ bằng PDF.js, có phóng to/thu nhỏ và nút quay về danh sách nguồn (các định dạng khác chỉ dùng để hỏi đáp).

@@ -6,12 +6,31 @@
   "description": "Frontend RAG Course (web + desktop Windows)",
   "type": "module",
   "main": "electron/main.cjs",
+  "author": "RAG Course",
+  "build": {
+    "appId": "vn.ragcourse.desktop",
+    "productName": "RAG Course",
+    "copyright": "RAG Course 2026",
+    "directories": { "output": "outputs/installer" },
+    "files": ["dist/**", "electron/**", "package.json"],
+    "win": {
+      "target": "nsis",
+      "icon": "electron/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
+  },
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "start": "node scripts/desktop.cjs",
     "build": "tsc --noEmit && vite build",
     "desktop": "electron .",
     "package": "tsc --noEmit && vite build && node scripts/package-desktop.cjs",
+    "installer": "tsc --noEmit && vite build && electron-builder --win",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/domain.test.ts tests/answer-format.test.ts"
   },
@@ -27,6 +46,7 @@
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.1.2",
     "electron": "45.1.0",
+    "electron-builder": "^26.18.0",
     "typescript": "7.0.2",
     "vite": "8.3.5"
   }

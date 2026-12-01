@@ -1,22 +1,29 @@
 /** Chuyển dữ liệu từ API backend sang kiểu dùng trong giao diện. */
-import type { ApiChatSession, ApiDocument } from './api';
-import type { Citation, Conversation, SourceDocument } from './domain';
+import type { ApiChatSession, ApiDocument } from './api.ts';
+import { friendlyIndexMessage, type Citation, type Conversation, type SourceDocument } from './domain.ts';
 
-/** Chỉ tài liệu đã index mới chọn được để hỏi; còn lại hiện lý do và nút "Index lại". */
+/** Chỉ tài liệu đã index mới chọn được để hỏi; tài liệu mới tải lên/đang index hiện tiến trình, lỗi hiện lý do và nút "Chuẩn bị lại". */
 export function mapApiDocs(apiDocs: ApiDocument[], courseId: string): SourceDocument[] {
-  return apiDocs.map(d => ({
-    id: String(d.document_id),
-    documentId: d.document_id,
-    courseId,
-    name: d.filename,
-    status: d.status === 'indexed' ? 'ready' : 'failed',
-    statusText:
-      d.status === 'indexed'
+  return apiDocs.map(d => {
+    const status = d.status === 'indexed' ? 'ready' : d.status === 'failed' ? 'failed' : 'processing';
+    const statusText =
+      status === 'ready'
         ? 'Sẵn sàng để hỏi'
-        : d.status === 'failed'
-          ? 'Không đọc được nội dung tệp'
-          : 'Chưa sẵn sàng để hỏi',
-  }));
+        : status === 'failed'
+          ? d.error
+            ? friendlyIndexMessage(d.error)
+            : 'Không đọc được nội dung tệp'
+          : 'Đang chuẩn bị…';
+    return {
+      id: String(d.document_id),
+      documentId: d.document_id,
+      courseId,
+      name: d.filename,
+      status,
+      statusText,
+      ...(d.error ? { errorDetail: d.error } : {}),
+    };
+  });
 }
 
 /** Tin nhắn được tải riêng khi mở cuộc trò chuyện. */

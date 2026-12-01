@@ -13,6 +13,11 @@ chromadb
 pypdf
 python-docx
 rank-bm25
+httpx
 sentence-transformers
 psycopg[binary]
 boto3
+markitdown[all]
+openai
+pdfplumber
+filelock

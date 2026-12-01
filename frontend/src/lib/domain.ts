@@ -27,10 +27,14 @@ export interface SourceDocument {
   documentId: number;
   courseId: string;
   name: string;
-  /** ready = đã index, chọn được để hỏi; failed = chưa index hoặc không đọc được */
+  /** processing = đang tải lên hoặc đang chuẩn bị; ready = đã index, chọn được để hỏi; failed = không đọc được hoặc chuẩn bị lỗi */
   status: DocumentStatus;
   /** Mô tả trạng thái hiển thị dưới tên tệp */
   statusText: string;
+  /** true khi tệp là dòng tạm đang gửi lên máy chủ */
+  uploading?: boolean;
+  /** Chi tiết lỗi từ máy chủ nếu bước chuẩn bị ở nền thất bại */
+  errorDetail?: string;
 }
 
 export interface Citation {
@@ -67,10 +71,10 @@ export const emptyState: AppState = { courses: [], documents: [], conversations:
 // ---------------------------------------------------------------- Kiểm tra dữ liệu nhập
 
 /** Khớp với giới hạn của backend (POST /api/courses/{id}/files) */
-export const MAX_FILE_MB = 40;
+export const MAX_FILE_MB = 10;
 export const MAX_FILES_PER_UPLOAD = 10;
-export const ACCEPTED_FILE_TYPES = '.pdf,.docx,.txt,.md';
-export const ACCEPTED_FILE_LABEL = 'PDF, DOCX, TXT, MD';
+export const ACCEPTED_FILE_TYPES = '.pdf,.docx,.txt,.md,.pptx,.xlsx,.png,.jpg,.jpeg';
+export const ACCEPTED_FILE_LABEL = 'PDF, DOCX, PPTX, XLSX, TXT, MD, PNG, JPG';
 
 export function validateCourse(name: string) {
   const trimmed = name.trim();
@@ -80,7 +84,7 @@ export function validateCourse(name: string) {
 }
 
 export function validateFile(file: { name: string; size: number }) {
-  if (!/\.(pdf|docx|txt|md)$/i.test(file.name)) return `Chỉ hỗ trợ tài liệu ${ACCEPTED_FILE_LABEL}.`;
+  if (!/\.(pdf|docx|txt|md|pptx|xlsx|png|jpe?g)$/i.test(file.name)) return `Chỉ hỗ trợ tài liệu ${ACCEPTED_FILE_LABEL}.`;
   if (file.size <= 0) return 'Tệp rỗng. Vui lòng chọn một tài liệu khác.';
   if (file.size > MAX_FILE_MB * 1024 * 1024) return `Tệp vượt giới hạn ${MAX_FILE_MB} MB.`;
   return '';
@@ -167,6 +171,12 @@ export function friendlyAuthError(message: string) {
 export function friendlyIndexMessage(message: string) {
   if (/429|RESOURCE_EXHAUSTED|quota/i.test(message)) {
     return 'Dịch vụ AI đang tạm hết hạn mức. Vui lòng đợi vài phút rồi bấm "Chuẩn bị tài liệu" lại.';
+  }
+  if (/524|quá thời gian chờ|timeout/i.test(message)) {
+    return 'Tệp lớn nên máy chủ đang tiếp tục chuẩn bị ở nền. Vui lòng đợi thêm giây lát.';
+  }
+  if (/đang chuẩn bị tài liệu/i.test(message)) {
+    return 'Đang chuẩn bị tài liệu để hỏi đáp, tệp lớn có thể mất ít phút...';
   }
   if (/index tài liệu khóa học thành công/i.test(message)) return 'Đã chuẩn bị xong tài liệu, bạn có thể đặt câu hỏi.';
   if (/^lỗi khi index/i.test(message)) return 'Máy chủ gặp lỗi khi chuẩn bị tài liệu. Vui lòng thử lại sau.';

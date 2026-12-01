@@ -11,7 +11,7 @@ export function ChatPanel({
   messages,
   draft,
   setDraft,
-  selectedCount,
+  readyCount,
   hasDocuments,
   pending,
   onSend,
@@ -27,7 +27,7 @@ export function ChatPanel({
   messages: Message[];
   draft: string;
   setDraft: (text: string) => void;
-  selectedCount: number;
+  readyCount: number;
   hasDocuments: boolean;
   pending: boolean;
   onSend: (question: string) => void;
@@ -66,7 +66,7 @@ export function ChatPanel({
   const interrupted = !pending && (lastMessage?.role === 'user' || !!lastMessage?.failed);
 
   function submit() {
-    if (draft.trim() && selectedCount && !pending) onSend(draft.trim());
+    if (draft.trim() && readyCount && !pending) onSend(draft.trim());
   }
 
   async function copyAnswer(message: Message) {
@@ -82,16 +82,16 @@ export function ChatPanel({
   }
 
   const welcome = (
-    <div className={`chat-welcome ${selectedCount ? 'chat-welcome-ready' : 'chat-welcome-empty'}`}>
+    <div className={`chat-welcome ${readyCount ? 'chat-welcome-ready' : 'chat-welcome-empty'}`}>
       <div className={`welcome-symbol theme-${course.color}`}>
         <BookOpen size={34} strokeWidth={1.4} />
       </div>
       <h3>{course.name}</h3>
       <p>{course.description || 'Tập hợp nguồn tài liệu và bắt đầu khám phá kiến thức.'}</p>
       <div className="welcome-source-count">
-        <FileText size={14} /> {selectedCount} nguồn sẵn sàng cho cuộc trò chuyện
+        <FileText size={14} /> {readyCount} nguồn sẵn sàng cho cuộc trò chuyện
       </div>
-      {selectedCount > 0 ? (
+      {readyCount > 0 ? (
         <>
           <div className="welcome-divider" />
           <h4>Bạn muốn tìm hiểu điều gì?</h4>
@@ -105,7 +105,7 @@ export function ChatPanel({
                   title={question}
                   onClick={() => {
                     // Đang sẵn sàng thì hỏi luôn; nếu không thì đưa vào ô nhập để sửa
-                    if (selectedCount && !pending) {
+                    if (readyCount && !pending) {
                       onSend(question);
                     } else {
                       setDraft(question);
@@ -125,12 +125,12 @@ export function ChatPanel({
         <div className="notebook-empty">
           <p>
             {hasDocuments
-              ? 'Chọn tài liệu sẵn sàng ở cột Nguồn để bắt đầu đặt câu hỏi và đối chiếu nội dung.'
-              : 'Thêm giáo trình, bài giảng hoặc tài liệu của môn học. Các nguồn được chọn sẽ dùng cho cuộc trò chuyện của bạn.'}
+              ? 'Tài liệu của môn chưa sẵn sàng để hỏi. Mở cột Nguồn để xem trạng thái.'
+              : 'Thêm giáo trình, bài giảng hoặc tài liệu của môn học để bắt đầu đặt câu hỏi.'}
           </p>
           {hasDocuments ? (
             <button className="button button-secondary" onClick={onSources}>
-              <BookOpen size={16} /> Chọn nguồn tài liệu
+              <BookOpen size={16} /> Xem tài liệu
             </button>
           ) : (
             <>
@@ -194,10 +194,10 @@ export function ChatPanel({
         <div className="chat-interrupted">
           <p role="status">
             {lastMessage?.failed
-              ? 'Phản hồi chưa thành công. Bạn có thể thử lại với các nguồn đang chọn.'
-              : 'Câu hỏi này chưa có câu trả lời. Bạn có thể thử lại với các nguồn đang chọn.'}
+              ? 'Phản hồi chưa thành công. Bạn có thể thử lại.'
+              : 'Câu hỏi này chưa có câu trả lời. Bạn có thể thử lại.'}
           </p>
-          <button className="text-button" disabled={!selectedCount} onClick={onRetry}>
+          <button className="text-button" disabled={!readyCount} onClick={onRetry}>
             <RefreshCw size={14} /> Thử lại câu trả lời
           </button>
         </div>
@@ -216,7 +216,6 @@ export function ChatPanel({
     <section className="chat-panel panel" aria-label={`Trò chuyện môn ${course.name}`}>
       <header className="panel-heading">
         <h2>Trò chuyện</h2>
-        <span className="panel-meta"><span className="status-dot" /> {selectedCount} nguồn đã chọn</span>
       </header>
       <div
         className="chat-scroll"
@@ -230,16 +229,16 @@ export function ChatPanel({
         {messages.length === 0 ? welcome : messageList}
       </div>
       <footer className="chat-footer">
-        {!selectedCount && (
+        {!readyCount && (
           <button className="no-sources-note" onClick={onSources}>
-            <FileText size={15} /> Chọn ít nhất một nguồn sẵn sàng để bắt đầu.
+            <FileText size={15} /> {hasDocuments ? 'Chưa có tài liệu sẵn sàng để hỏi.' : 'Thêm tài liệu cho môn học để bắt đầu.'}
           </button>
         )}
-        <div className={`composer ${selectedCount ? '' : 'composer-inactive'}`}>
+        <div className={`composer ${readyCount ? '' : 'composer-inactive'}`}>
           <textarea
             ref={input}
             aria-label="Nhập câu hỏi"
-            placeholder={selectedCount ? 'Hỏi bất cứ điều gì về tài liệu của bạn…' : 'Chọn nguồn tài liệu để đặt câu hỏi…'}
+            placeholder={readyCount ? 'Hỏi bất cứ điều gì về tài liệu của bạn…' : 'Cần ít nhất một tài liệu sẵn sàng để đặt câu hỏi…'}
             value={draft}
             maxLength={2000}
             rows={2}
@@ -254,15 +253,15 @@ export function ChatPanel({
           />
           <div className="composer-bottom">
             <span>
-              {selectedCount} nguồn <span className="composer-hint">· Shift + Enter để xuống dòng</span>
+              {readyCount} nguồn <span className="composer-hint">· Shift + Enter để xuống dòng</span>
             </span>
-            <button aria-label="Gửi câu hỏi" className="send-button" disabled={!draft.trim() || !selectedCount || pending} onClick={submit}>
+            <button aria-label="Gửi câu hỏi" className="send-button" disabled={!draft.trim() || !readyCount || pending} onClick={submit}>
               {pending ? <LoaderCircle size={17} className="spin" /> : <ArrowUp size={19} />}
             </button>
           </div>
         </div>
         <p className="chat-disclaimer">
-          <Sparkles size={11} /> Câu trả lời do AI tạo từ tài liệu đã chọn. Hãy đối chiếu với nguồn.
+          <Sparkles size={11} /> Câu trả lời do AI tạo từ tài liệu của môn học. Hãy đối chiếu với nguồn.
         </p>
       </footer>
     </section>

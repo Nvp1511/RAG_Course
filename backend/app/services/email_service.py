@@ -4,13 +4,10 @@ import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
-from dotenv import load_dotenv
-
 logger = logging.getLogger(__name__)
 
 
 def _get_smtp_config():
-	load_dotenv(override=True)
 	host = os.getenv("SMTP_HOST", "smtp.gmail.com")
 	port = int(os.getenv("SMTP_PORT", "587"))
 	user = os.getenv("SMTP_USER", "").strip()

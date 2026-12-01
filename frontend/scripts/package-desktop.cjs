@@ -22,7 +22,7 @@ const root = path.resolve(__dirname, '..');
     asar: true, prune: false, overwrite: true,
     icon: path.join(root, 'electron', 'icon.ico'),
     executableName: 'RAG Course', appCopyright: 'RAG Course 2026',
-    win32metadata: { CompanyName: 'RAG Course', FileDescription: 'RAG Course — Frontend Demo', ProductName: 'RAG Course' },
+    win32metadata: { CompanyName: 'RAG Course', FileDescription: 'RAG Course — Ứng dụng học tập', ProductName: 'RAG Course' },
   });
   console.log(apps.join('\n'));
 })().catch(error => { console.error(error); process.exitCode = 1; });

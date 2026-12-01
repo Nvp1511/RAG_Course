@@ -429,9 +429,6 @@ svg {
   padding: 40px 48px 24px;
   background: #fdfdf9;
 }
-.auth-form-side > .status-badge {
-  align-self: flex-end;
-}
 .auth-form-wrap {
   width: min(100%, 385px);
   margin: auto;
@@ -1309,9 +1306,6 @@ form label textarea {
   }
   .auth-form-side {
     padding: 24px;
-  }
-  .auth-form-side > .status-badge {
-    align-self: center;
   }
   .auth-form-wrap {
     padding: 32px 0;

@@ -9,36 +9,41 @@ from sqlalchemy.orm import Session
 
 from app.api.auth import get_current_user
 from app.api.courses import get_owned_course
+from app.api.qa import clear_doc_index_errors, get_doc_index_error
 from app.database import get_db
 from app.models.course import Course
 from app.models.document import Document
 from app.models.user import User
 from app.schemas.document import DocumentResponse
 
-from app.rag.rag import CourseRAG, CHROMA_DIR, BM25_DIR
-from app.rag.vectorstores.chroma import ChromaVectorStore
+from app.rag import index_store
 from app.storage import (
-    delete_from_r2,
+    delete_stored_file,
     download_from_r2,
     is_r2_configured,
     upload_to_r2,
+    write_r2_cache,
 )
 
 router = APIRouter(prefix="/courses", tags=["documents"])
 
 UPLOAD_DIR = Path("uploads")
-MAX_FILE_SIZE = 40 * 1024 * 1024
+MAX_FILE_SIZE = 10 * 1024 * 1024
 READ_CHUNK_SIZE = 1024 * 1024
-ALLOWED_EXTENSIONS = {".pdf", ".txt", ".md", ".doc", ".docx"}
+ALLOWED_EXTENSIONS = {
+    ".pdf", ".txt", ".md", ".docx", ".pptx", ".xlsx", ".png", ".jpg", ".jpeg"
+}
 
 
 def _has_valid_file_signature(extension: str, content: bytes) -> bool:
     if extension == ".pdf":
         return content.startswith(b"%PDF-")
-    if extension in {".docx"}:
+    if extension in {".docx", ".pptx", ".xlsx"}:
         return content.startswith(b"PK")
-    if extension == ".doc":
-        return content.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    if extension == ".png":
+        return content.startswith(b"\x89PNG\r\n\x1a\n")
+    if extension in {".jpg", ".jpeg"}:
+        return content.startswith(b"\xff\xd8\xff")
     if extension in {".txt", ".md"}:
         if b"\x00" in content:
             return False
@@ -84,7 +89,7 @@ def upload_file(
         if len(content) > MAX_FILE_SIZE:
             raise HTTPException(
                 status_code=413,
-                detail="File quá lớn. Dung lượng tối đa là 40 MB",
+                detail="File quá lớn. Dung lượng tối đa là 10 MB",
             )
 
     content = bytes(content)
@@ -99,6 +104,7 @@ def upload_file(
             content,
             file.content_type or "application/octet-stream",
         )
+        write_r2_cache(object_key, content)
         filepath = object_key
     else:
         course_dir = UPLOAD_DIR / "courses" / str(course_id)
@@ -127,7 +133,14 @@ def list_files(
     current_user: User = Depends(get_current_user),
 ):
     get_owned_course(course_id, current_user.id, db)
-    files = db.scalars(select(Document).where(Document.course_id == course_id)).all()
+    files = db.scalars(
+        select(Document)
+        .where(Document.course_id == course_id)
+        .order_by(Document.document_id)
+    ).all()
+    for doc in files:
+        if doc.status == "failed":
+            doc.error = get_doc_index_error(doc.document_id)
     return files
 
 
@@ -169,29 +182,18 @@ def delete_file(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    document = get_owned_document(file_id, current_user.id, db)
-    course_id = document.course_id
-    if is_r2_configured() and document.filepath.startswith("courses/"):
-        delete_from_r2(document.filepath)
-    else:
-        path = Path(document.filepath)
-        if path.exists():
-            path.unlink()
-    db.delete(document)
-    db.commit()
-    remaining_files = db.scalars(
-        select(Document).where(Document.course_id == course_id)
-    ).all()
-    if remaining_files:
-        rag = CourseRAG()
-        rag.index_course(course_id=course_id, db=db)
-    else:
-        try:
-            store = ChromaVectorStore(db_dir=str(CHROMA_DIR), collection_name=f"course_{course_id}")
-            store.client.delete_collection(f"course_{course_id}")
-        except Exception:
-            pass
-        bm25_file = BM25_DIR / f"course_{course_id}.pkl"
-        if bm25_file.exists():
-            bm25_file.unlink()
+    user_id = current_user.id
+    course_id = get_owned_document(file_id, user_id, db).course_id
+    db.close()
+
+    # Gỡ khỏi chỉ mục trước khi xóa bản ghi: nếu gỡ lỗi thì chưa mất gì và có thể thử lại
+    with index_store.publish_lock(course_id):
+        document = get_owned_document(file_id, user_id, db)
+        filepath = document.filepath
+        index_store.remove_document(course_id, file_id, filepath)
+        db.delete(document)
+        db.commit()
+
+    clear_doc_index_errors([file_id])
+    delete_stored_file(filepath)
     return {"message": "File deleted and search index updated"}

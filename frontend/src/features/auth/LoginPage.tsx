@@ -1,4 +1,4 @@
-import { useState, useEffect, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import { ArrowRight, Eye, EyeOff, FileText, Quote, Sparkles, KeyRound, RefreshCw, ArrowLeft } from 'lucide-react';
 import { Brand } from '../../components/Brand';
 import { friendlyAuthError, normalizeAccountId, validateUsername, type User } from '../../lib/domain';
@@ -17,25 +17,6 @@ export function LoginPage({ onLogin, initialNotice = '' }: { onLogin: (user: Use
   const [error, setError] = useState('');
   const [notice, setNotice] = useState(initialNotice);
   const [busy, setBusy] = useState(false);
-  const [backendLive, setBackendLive] = useState<boolean | null>(null);
-
-  useEffect(() => {
-    let mounted = true;
-    // Kiểm tra kết nối; nếu chưa có thì thử lại mỗi 5 giây (vd. backend đang khởi động)
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const check = () => {
-      api.checkHealth().then(live => {
-        if (!mounted) return;
-        setBackendLive(live);
-        if (!live) timer = setTimeout(check, 5000);
-      });
-    };
-    check();
-    return () => {
-      mounted = false;
-      if (timer) clearTimeout(timer);
-    };
-  }, []);
 
   function switchMode(nextMode: AuthMode) {
     setMode(nextMode);
@@ -226,10 +207,6 @@ export function LoginPage({ onLogin, initialNotice = '' }: { onLogin: (user: Use
       </section>
 
       <section className="auth-form-side">
-        <span className="status-badge">
-          <span className="status-dot" style={{ background: backendLive === true ? '#438a4d' : backendLive === false ? '#c0533a' : '#888' }} />
-          {backendLive === true ? 'Máy chủ: Sẵn sàng' : backendLive === false ? 'Không kết nối được máy chủ' : 'Đang kiểm tra kết nối…'}
-        </span>
         <div className="auth-form-wrap">
           {mode !== 'login' && (
             <button type="button" className="auth-back-button" disabled={busy} onClick={() => switchMode('login')}>
@@ -415,12 +392,6 @@ export function LoginPage({ onLogin, initialNotice = '' }: { onLogin: (user: Use
                 <RefreshCw size={14} className={busy ? 'spin' : ''} /> Gửi lại mã OTP
               </button>
             </div>
-          )}
-
-          {backendLive === false && (
-            <p className="form-error" role="alert">
-              Không kết nối được máy chủ RAG Course. Hãy kiểm tra backend đã chạy ở cổng 8000.
-            </p>
           )}
         </div>
       </section>
