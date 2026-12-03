@@ -64,12 +64,33 @@ class ChromaVectorStore(BaseVectorStore):
         metadatas = [dict(m or {}) for m in (data.get("metadatas") or [])]
         return ids, embeddings, documents, metadatas
 
-    def query(self, query_embedding: list[float], top_k: int) -> list[tuple[str, dict]]:
-        count = self.collection.count()
-        if count == 0:
-            return []
-        effective_k = min(top_k, count)
-        results = self.collection.query(query_embeddings=[query_embedding], n_results=effective_k)
+    def query(
+        self,
+        query_embedding: list[float],
+        top_k: int,
+        document_ids: set[int] | None = None,
+    ) -> list[tuple[str, dict]]:
+        if document_ids is not None:
+            ids_list = sorted(document_ids)
+            if not ids_list:
+                return []
+            where_filter = {"document_id": {"$in": ids_list}}
+            matched = self.collection.get(where=where_filter, include=[])
+            matched_count = len(matched.get("ids") or [])
+            if matched_count == 0:
+                return []
+            effective_k = min(top_k, matched_count)
+            results = self.collection.query(
+                query_embeddings=[query_embedding],
+                n_results=effective_k,
+                where=where_filter,
+            )
+        else:
+            count = self.collection.count()
+            if count == 0:
+                return []
+            effective_k = min(top_k, count)
+            results = self.collection.query(query_embeddings=[query_embedding], n_results=effective_k)
         if not results.get("documents") or not results["documents"][0]:
             return []
         chunks = results["documents"][0]

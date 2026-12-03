@@ -1,7 +1,9 @@
 import heapq
 import os
 import pickle
+import re
 import threading
+import unicodedata
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,7 +14,8 @@ _file_lock = threading.Lock()
 
 
 def simple_tokenize(text: str) -> list[str]:
-    return text.lower().split()
+    normalized = unicodedata.normalize("NFC", text).lower()
+    return re.findall(r"[^\W_]+", normalized)
 
 
 class BM25Store:
@@ -32,18 +35,44 @@ class BM25Store:
         if not documents:
             self.bm25 = None
             return
-        tokenized = [simple_tokenize(doc) for doc in documents]
+        safe_metas = metadatas if metadatas and len(metadatas) == len(documents) else [{}] * len(documents)
+        tokenized = []
+        for doc, meta in zip(documents, safe_metas):
+            source = (meta or {}).get("source") or ""
+            source_tokens = simple_tokenize(source) if source else []
+            tokenized.append(source_tokens + simple_tokenize(doc))
         self.bm25 = BM25Okapi(tokenized)
 
-    def query(self, question: str, top_k: int) -> list[tuple[str, dict]]:
+    def query(
+        self,
+        question: str,
+        top_k: int,
+        document_ids: set[int] | None = None,
+    ) -> list[tuple[str, dict]]:
         if self.bm25 is None or not self.documents:
             return []
+        if document_ids is not None:
+            candidate_indices = [
+                i for i, meta in enumerate(self.metadatas)
+                if (meta or {}).get("document_id") in document_ids
+            ]
+            if not candidate_indices:
+                return []
+        else:
+            candidate_indices = range(len(self.documents))
+
         tokens = simple_tokenize(question)
         if not tokens:
+            if document_ids is not None:
+                return [(self.documents[i], self.metadatas[i]) for i in list(candidate_indices)[:top_k]]
             return []
         scores = self.bm25.get_scores(tokens)
-        top_k = min(top_k, len(scores))
-        top_indices = heapq.nlargest(top_k, range(len(scores)), key=scores.__getitem__)
+        effective_k = min(top_k, len(candidate_indices))
+        top_indices = heapq.nlargest(
+            effective_k,
+            candidate_indices,
+            key=lambda i: (scores[i], -i),
+        )
         return [(self.documents[i], self.metadatas[i]) for i in top_indices]
 
     def save(self, path: str | Path):

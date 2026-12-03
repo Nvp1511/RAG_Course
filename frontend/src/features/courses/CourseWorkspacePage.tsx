@@ -466,7 +466,7 @@ export function CourseWorkspacePage({
         courseIdNum,
         Number(currentChatId),
         question,
-        4,
+        6,
         readyDocuments.map(d => d.documentId),
       );
       const assistantText = res.assistant_message.content;
