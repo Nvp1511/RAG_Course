@@ -29,7 +29,7 @@ class ChatMessageResponse(BaseModel):
 
 class SendMessageRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
-    top_k: int = Field(default=4, ge=1, le=10)
+    top_k: int = Field(default=6, ge=1, le=10)
 
 
 class SendMessageResponse(BaseModel):

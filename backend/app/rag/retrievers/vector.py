@@ -7,8 +7,15 @@ class VectorRetriever(BaseRetriever):
         self.store = store
         self.query_embedding = query_embedding
 
-    def retrieve(self, question: str, top_k: int) -> list[tuple[str, dict]]:
+    def retrieve(
+        self,
+        question: str,
+        top_k: int,
+        document_ids: set[int] | None = None,
+    ) -> list[tuple[str, dict]]:
         query_embedding = self.query_embedding
         if query_embedding is None:
             query_embedding = self.embedder.embed([question], input_type="query")[0]
+        if document_ids is not None:
+            return self.store.query(query_embedding, top_k, document_ids=document_ids)
         return self.store.query(query_embedding, top_k)

@@ -991,3 +991,64 @@ def test_cloudflare_embedder_runs_batches_concurrently_preserving_order(monkeypa
 
     assert max_in_flight[0] >= 2
     assert vectors == [[0.0], [1.0], [2.0], [3.0], [4.0], [5.0]]
+
+
+def test_default_top_k_is_6_and_le_remains_10():
+    from pydantic import ValidationError
+    from app.schemas.chat import SendMessageRequest
+    from app.schemas.qa import AskRequest
+
+    assert SendMessageRequest(question="hi").top_k == 6
+    assert AskRequest(question="hi").top_k == 6
+    assert SendMessageRequest(question="hi", top_k=10).top_k == 10
+    with pytest.raises(ValidationError):
+        SendMessageRequest(question="hi", top_k=11)
+    with pytest.raises(ValidationError):
+        AskRequest(question="hi", top_k=11)
+
+
+def test_filename_priority_retrieves_mentioned_small_doc_over_large_old_doc(env):
+    import unicodedata
+
+    course_id = env.course()
+    # Tài liệu cũ rất dài (30 đoạn lặp từ khóa 'tóm tắt tài liệu hệ thống'), dễ áp đảo top_k=6
+    big_text = "\n\n".join(
+        f"# Phần {i}\nTóm tắt tài liệu hệ thống bán sách trực tuyến đoạn thứ {i} với nhiều chi tiết."
+        for i in range(1, 31)
+    )
+    env.add(course_id, "Do_An_Website_Ban_Sach.md", big_text.encode("utf-8"))
+
+    # Tài liệu mới rất ngắn, nội dung bên trong KHÔNG chứa tên file; tên file lưu dạng NFD như trên macOS
+    nfd_name = unicodedata.normalize("NFD", "THÀNH-VIÊN-1.txt")
+    env.add(course_id, nfd_name, "Quy trình phân chia nhiệm vụ nhóm gồm thiết kế CSDL và kiểm thử.".encode("utf-8"))
+    env.index(course_id)
+
+    # Người dùng gõ NFC bình thường và hỏi tóm tắt đích danh tên tài liệu mới (kể cả đang có lịch sử chat cũ)
+    history = [
+        {"role": "user", "content": "Website bán sách có chức năng gì?"},
+        {"role": "assistant", "content": "Hệ thống có giỏ hàng và thanh toán."},
+    ]
+    result = CourseRAG(FakeEmbedder()).ask(
+        course_id,
+        "Tóm tắt nội dung THÀNH VIÊN 1 giúp mình",
+        chat_history=history,
+    )
+    assert "phân chia nhiệm vụ nhóm" in result["answer"]
+    # Không bị kéo nhầm sang tài liệu bán sách khi đã nêu đích danh file mới
+    assert "bán sách trực tuyến" not in result["answer"]
+
+
+def test_structural_filename_soft_priority_keeps_both_file_and_general_context(env):
+    course_id = env.course()
+    big_text = "\n\n".join(
+        f"# Mục {i}\nChương 1 giới thiệu tổng quan kiến trúc phần mềm phân tán mục {i}."
+        for i in range(1, 15)
+    )
+    env.add(course_id, "Giao_Trinh_Chinh.md", big_text.encode("utf-8"))
+    env.add(course_id, "CHƯƠNG 1.txt", "Định nghĩa riêng trong tệp rời: mô hình client server cơ bản.".encode("utf-8"))
+    env.index(course_id)
+
+    # Chỉ hỏi "chương 1" chung chung (không ghi .txt hay 'file'): cả tệp 'CHƯƠNG 1.txt' lẫn giáo trình chính đều có mặt
+    answer = CourseRAG(FakeEmbedder()).ask(course_id, "Nội dung chương 1 nói về gì?")["answer"]
+    assert "mô hình client server cơ bản" in answer
+    assert "kiến trúc phần mềm phân tán" in answer

@@ -446,7 +446,7 @@ export const api = {
     });
   },
 
-  async askQuestion(courseId: number | string, question: string, topK: number = 4, documentIds?: number[]): Promise<AskResponse> {
+  async askQuestion(courseId: number | string, question: string, topK: number = 6, documentIds?: number[]): Promise<AskResponse> {
     return this.request<AskResponse>(`/api/courses/${courseId}/ask`, {
       method: 'POST',
       body: JSON.stringify({ question, top_k: topK, document_ids: documentIds }),
@@ -473,7 +473,7 @@ export const api = {
     courseId: number | string,
     chatId: number | string,
     question: string,
-    topK: number = 4,
+    topK: number = 6,
     documentIds?: number[]
   ): Promise<SendMessageResponse> {
     return this.request<SendMessageResponse>(`/api/courses/${courseId}/chats/${chatId}/messages`, {

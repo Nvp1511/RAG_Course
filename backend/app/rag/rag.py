@@ -1,6 +1,8 @@
 import logging
 import os
 import re
+import unicodedata
+from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +20,7 @@ from app.rag.loader import Loader
 from app.rag.prompt import Prompt, SYSTEM_PROMPT
 from app.rag.retrievers import HybridRetriever, VectorRetriever
 from app.rag.retrievers.bm25store import BM25Store
+from app.rag.retrievers.hybrid import _chunk_identity
 from app.rag.splitter import Splitter
 from app.rag.vectorstores.chroma import ChromaVectorStore, delete_collection
 from app.models.document import Document
@@ -31,15 +34,109 @@ REFERENCE_MARKERS = (
     "nó", "này", "đó", "kia", "ấy", "đấy", "trên", "còn", "trước", "tiếp theo",
     "sau đó", "vừa rồi", "it", "this", "that", "they", "them", "these", "those",
 )
+GENERIC_SINGLE_STEMS = {
+    "tailieu", "baigiang", "giaotrinh", "baitap", "chuong",
+    "document", "documents", "lecture", "notes", "readme", "slides",
+}
+STRUCTURAL_STEM_RE = re.compile(
+    r"^(chương|chuong|bài|bai|phần|phan|mục|muc|slide|tuần|tuan|buổi|buoi)\s+\d+$"
+)
+FILE_CUE_PREFIXES = ("file", "tệp", "tep", "tài liệu", "tai lieu", "nguồn", "nguon")
+
+
+def has_reference_marker(question: str) -> bool:
+    words = re.findall(r"\w+", unicodedata.normalize("NFC", question).lower())
+    if not words:
+        return False
+    padded = f" {' '.join(words)} "
+    return any(f" {marker} " in padded for marker in REFERENCE_MARKERS)
 
 
 def needs_reformulation(question: str) -> bool:
     """Câu hỏi dài và không có từ tham chiếu thường đã đủ ngữ cảnh: bỏ qua một lượt gọi LLM."""
-    words = re.findall(r"\w+", question.lower())
+    words = re.findall(r"\w+", unicodedata.normalize("NFC", question).lower())
     if len(words) <= SHORT_QUESTION_WORDS:
         return True
-    padded = f" {' '.join(words)} "
-    return any(f" {marker} " in padded for marker in REFERENCE_MARKERS)
+    return has_reference_marker(question)
+
+
+def find_mentioned_documents(
+    question: str, metadatas: list[dict]
+) -> tuple[set[int], set[int]]:
+    """
+    Đối chiếu câu hỏi với tên các tài liệu đã index trong khóa học (chuẩn hóa Unicode NFC/NFD).
+    Trả về (strong_doc_ids, soft_doc_ids):
+    - strong_doc_ids: người dùng nêu đích danh tên file (kèm đuôi .pdf/.docx, kèm từ 'file'/'tệp', hoặc tên riêng đặc trưng).
+    - soft_doc_ids: tên file trùng nhãn cấu trúc chung (ví dụ 'Chương 1.docx' khi hỏi 'chương 1') -> ưu tiên lên đầu nhưng vẫn giữ ngữ cảnh chung.
+    """
+    if not question or not metadatas:
+        return set(), set()
+
+    q_nfc = unicodedata.normalize("NFC", question).lower()
+    q_words = re.findall(r"[^\W_]+", q_nfc)
+    if not q_words:
+        return set(), set()
+    q_tokens = f" {' '.join(q_words)} "
+
+    seen_docs: dict[int, str] = {}
+    for meta in metadatas:
+        if not meta:
+            continue
+        doc_id = meta.get("document_id")
+        source = meta.get("source")
+        if doc_id is not None and source and int(doc_id) not in seen_docs:
+            seen_docs[int(doc_id)] = str(source)
+
+    strong: set[int] = set()
+    soft: set[int] = set()
+
+    for doc_id, raw_source in seen_docs.items():
+        src_nfc = unicodedata.normalize("NFC", raw_source).strip().lower()
+        stem_nfc = Path(src_nfc).stem.strip()
+        ext_nfc = Path(src_nfc).suffix.lstrip(".").strip()
+        stem_words = re.findall(r"[^\W_]+", stem_nfc)
+        if not stem_words:
+            continue
+        stem_phrase = " ".join(stem_words)
+
+        # 1. Nêu cả tên kèm phần mở rộng (ví dụ "CHƯƠNG-1.docx", "chương 1.docx", "a.txt")
+        if ext_nfc and (
+            re.search(rf"(?<![^\W_]){re.escape(src_nfc)}(?![^\W_])", q_nfc)
+            or f" {stem_phrase} {ext_nfc} " in q_tokens
+        ):
+            strong.add(doc_id)
+            continue
+
+        # 2. Có từ chỉ định trực tiếp trước tên (ví dụ "file chương 1", "tệp project1")
+        if len(stem_phrase) >= 2 and any(
+            f" {prefix} {stem_phrase} " in q_tokens for prefix in FILE_CUE_PREFIXES
+        ):
+            strong.add(doc_id)
+            continue
+
+        # 3. Nhãn cấu trúc chung như "Chương 1", "Bài 2": ưu tiên mềm để không che khuất sách khác
+        if STRUCTURAL_STEM_RE.match(stem_phrase):
+            if f" {stem_phrase} " in q_tokens:
+                soft.add(doc_id)
+            continue
+
+        # 4. Tên riêng đặc trưng không cần gõ đuôi file (ví dụ "THÀNH VIÊN 1", "PROJECT1")
+        if len(stem_words) >= 2 and len(stem_phrase) >= 6:
+            if f" {stem_phrase} " in q_tokens:
+                strong.add(doc_id)
+            continue
+
+        if len(stem_words) == 1 and stem_phrase not in GENERIC_SINGLE_STEMS:
+            has_letter_and_digit = any(ch.isalpha() for ch in stem_phrase) and any(
+                ch.isdigit() for ch in stem_phrase
+            )
+            if ((len(stem_phrase) >= 5 and has_letter_and_digit) or len(stem_phrase) >= 8) and (
+                f" {stem_phrase} " in q_tokens
+            ):
+                strong.add(doc_id)
+
+    soft -= strong
+    return strong, soft
 
 
 @lru_cache(maxsize=2)
@@ -384,8 +481,77 @@ class CourseRAG:
 
         return question
 
-    def _retrieve(self, course_id: int, query: str, top_k: int) -> list[tuple[str, dict]]:
+    @staticmethod
+    def _retrieve_with_priority(
+        top_k: int,
+        bm25_store: BM25Store | None,
+        match_text: str,
+        run_search: Callable[[int, set[int] | None], list[tuple[str, dict]]],
+    ) -> list[tuple[str, dict]]:
+        if bm25_store is None or not bm25_store.metadatas:
+            return run_search(top_k, None)
+
+        strong_ids, soft_ids = find_mentioned_documents(match_text, bm25_store.metadatas)
+
+        def fetch_for_docs(doc_ids: set[int], limit: int) -> list[tuple[str, dict]]:
+            if len(doc_ids) == 1:
+                return run_search(limit, doc_ids)
+            buckets = [run_search(limit, {did}) for did in sorted(doc_ids)]
+            interleaved: list[tuple[str, dict]] = []
+            seen: set[tuple] = set()
+            round_idx = 0
+            while len(interleaved) < limit:
+                progressed = False
+                for bucket in buckets:
+                    if round_idx < len(bucket):
+                        progressed = True
+                        item = bucket[round_idx]
+                        key = _chunk_identity(item[0], item[1])
+                        if key not in seen:
+                            seen.add(key)
+                            interleaved.append(item)
+                            if len(interleaved) >= limit:
+                                break
+                if not progressed:
+                    break
+                round_idx += 1
+            return interleaved
+
+        if strong_ids:
+            focused = fetch_for_docs(strong_ids, top_k)
+            if focused:
+                return focused
+
+        if soft_ids:
+            priority_k = max(2, (top_k + 1) // 2)
+            prioritized = fetch_for_docs(soft_ids, priority_k)
+            general = run_search(top_k, None)
+            merged: list[tuple[str, dict]] = []
+            seen_keys: set[tuple] = set()
+            for item in (*prioritized, *general):
+                key = _chunk_identity(item[0], item[1])
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    merged.append(item)
+                    if len(merged) >= top_k:
+                        break
+            return merged
+
+        return run_search(top_k, None)
+
+    def _retrieve(
+        self,
+        course_id: int,
+        query: str,
+        top_k: int,
+        original_question: str | None = None,
+    ) -> list[tuple[str, dict]]:
         current_embed_id = _embedder_id(self.embedder)
+        match_text = (
+            query
+            if not original_question or original_question == query
+            else f"{original_question}\n{query}"
+        )
         # Gọi API embedding trước khi mở chỉ mục, để khoảng thời gian dùng chỉ mục là ngắn nhất
         query_embedding = self.embedder.embed([query], input_type="query")[0]
 
@@ -401,13 +567,24 @@ class CourseRAG:
                     "Khóa học %s được index bằng %s (hiện tại là %s); tạm dùng BM25 (vui lòng bấm Index lại).",
                     course_id, bm25_store.embed_model, current_embed_id,
                 )
-                return bm25_store.query(query, top_k)
+                return self._retrieve_with_priority(
+                    top_k,
+                    bm25_store,
+                    match_text,
+                    lambda limit, doc_ids: bm25_store.query(query, limit, document_ids=doc_ids),
+                )
             try:
                 chroma_store = index_store.open_vector_store(course_id, bm25_store)
-                retriever = VectorRetriever(self.embedder, chroma_store, query_embedding)
+                vector_retriever = VectorRetriever(self.embedder, chroma_store, query_embedding)
                 if bm25_store is not None:
-                    retriever = HybridRetriever(vector_retriever=retriever, bm25_store=bm25_store)
-                return retriever.retrieve(query, top_k=top_k)
+                    hybrid = HybridRetriever(vector_retriever=vector_retriever, bm25_store=bm25_store)
+                    return self._retrieve_with_priority(
+                        top_k,
+                        bm25_store,
+                        match_text,
+                        lambda limit, doc_ids: hybrid.retrieve(query, top_k=limit, document_ids=doc_ids),
+                    )
+                return vector_retriever.retrieve(query, top_k=top_k)
             except NotFoundError:
                 continue  # chỉ mục vừa được thay bằng bản mới: đọc lại
             except (InvalidDimensionException, InvalidArgumentError):
@@ -421,22 +598,45 @@ class CourseRAG:
         if bm25_store is None:
             return []  # khóa học chưa được index
         logger.warning("Khóa học %s thiếu collection Chroma, chỉ dùng BM25", course_id)
-        return bm25_store.query(query, top_k)
+        return self._retrieve_with_priority(
+            top_k,
+            bm25_store,
+            match_text,
+            lambda limit, doc_ids: bm25_store.query(query, limit, document_ids=doc_ids),
+        )
 
     def ask(
         self,
         course_id: int,
         question: str,
         chat_history: list[Any] | None = None,
-        top_k: int = 4,
+        top_k: int = 6,
     ) -> dict[str, Any]:
         """
         Nhận câu hỏi của người học, tìm kiếm tài liệu liên quan bằng Hybrid Search,
         tạo ngữ cảnh và gửi tới LLM Gemini để sinh câu trả lời.
         """
-        search_query = self.reformulate_query(question, chat_history)
+        should_reformulate = bool(chat_history)
+        if should_reformulate and not has_reference_marker(question):
+            bm25_preview = index_store.load_bm25(course_id)
+            if bm25_preview is not None:
+                strong_ids, _ = find_mentioned_documents(question, bm25_preview.metadatas)
+                if strong_ids:
+                    # Người dùng đã nêu đích danh tên tệp mới, không để lịch sử chat cũ viết đè chủ đề
+                    should_reformulate = False
 
-        retrieved = self._retrieve(course_id, search_query, top_k)
+        search_query = (
+            self.reformulate_query(question, chat_history)
+            if should_reformulate
+            else question
+        )
+
+        retrieved = self._retrieve(
+            course_id,
+            search_query,
+            top_k,
+            original_question=question,
+        )
 
         prompt_builder = Prompt(system_prompt=SYSTEM_PROMPT)
 
