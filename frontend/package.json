@@ -12,7 +12,8 @@
     "productName": "RAG Course",
     "copyright": "RAG Course 2026",
     "directories": { "output": "outputs/installer" },
-    "files": ["dist/**", "electron/**", "package.json"],
+    "npmRebuild": false,
+    "files": ["dist/**", "electron/**", "package.json", "!node_modules/**"],
     "win": {
       "target": "nsis",
       "icon": "electron/icon.ico",
@@ -21,6 +22,8 @@
     "mac": {
       "target": "dmg",
       "icon": "electron/icon.png",
+      "identity": "-",
+      "hardenedRuntime": false,
       "artifactName": "RAG-Course-Mac.dmg"
     },
     "nsis": {
