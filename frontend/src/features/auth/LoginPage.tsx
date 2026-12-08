@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { ArrowRight, Eye, EyeOff, FileText, Quote, Sparkles, KeyRound, RefreshCw, ArrowLeft } from 'lucide-react';
 import { Brand } from '../../components/Brand';
+import { InstallAppButton } from '../../components/InstallAppButton';
 import { friendlyAuthError, normalizeAccountId, validateUsername, type User } from '../../lib/domain';
 import { api } from '../../lib/api';
 
@@ -207,6 +208,9 @@ export function LoginPage({ onLogin, initialNotice = '' }: { onLogin: (user: Use
       </section>
 
       <section className="auth-form-side">
+        <div className="auth-top-bar">
+          <InstallAppButton />
+        </div>
         <div className="auth-form-wrap">
           {mode !== 'login' && (
             <button type="button" className="auth-back-button" disabled={busy} onClick={() => switchMode('login')}>

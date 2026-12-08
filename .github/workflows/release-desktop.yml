@@ -1,0 +1,114 @@
+name: Build & Release Desktop App
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tên phiên bản phát hành (ví dụ: v1.1.6)'
+        required: true
+        default: 'v1.1.6'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Installer (.exe)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js & Corepack (pnpm)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Enable pnpm via Corepack
+        run: corepack enable
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Windows NSIS Setup (.exe)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          pnpm run build
+          pnpm exec electron-builder --win --x64 --publish never
+
+      - name: Upload Windows Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: frontend/outputs/installer/RAG-Course-Setup.exe
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS Installer (.dmg)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js & Corepack (pnpm)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Enable pnpm via Corepack
+        run: corepack enable
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build macOS Universal (.dmg)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          pnpm run build
+          pnpm exec electron-builder --mac --universal --publish never
+
+      - name: Upload macOS Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-installer
+          path: frontend/outputs/installer/RAG-Course-Mac.dmg
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish to GitHub Releases
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or Update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: RAG Course Desktop ${{ github.event.inputs.tag || github.ref_name }}
+          make_latest: true
+          draft: false
+          prerelease: false
+          files: |
+            release-assets/RAG-Course-Setup.exe
+            release-assets/RAG-Course-Mac.dmg
+          body: |
+            ## Bộ cài đặt ứng dụng máy tính RAG Course
+            - **Windows (64-bit):** Tải `RAG-Course-Setup.exe` và mở để cài đặt. *(Nếu hiện cảnh báo Windows SmartScreen, bấm **More info** → **Run anyway**)*.
+            - **macOS (Apple Silicon & Intel):** Tải `RAG-Course-Mac.dmg`, mở tệp và kéo **RAG Course** vào thư mục **Applications**. *(Lần đầu mở nếu macOS hỏi bảo mật, bấm chuột phải vào ứng dụng chọn **Open**)*.

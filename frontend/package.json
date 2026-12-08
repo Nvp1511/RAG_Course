@@ -15,7 +15,13 @@
     "files": ["dist/**", "electron/**", "package.json"],
     "win": {
       "target": "nsis",
-      "icon": "electron/icon.ico"
+      "icon": "electron/icon.ico",
+      "artifactName": "RAG-Course-Setup.exe"
+    },
+    "mac": {
+      "target": "dmg",
+      "icon": "electron/icon.png",
+      "artifactName": "RAG-Course-Mac.dmg"
     },
     "nsis": {
       "oneClick": false,
@@ -31,6 +37,7 @@
     "desktop": "electron .",
     "package": "tsc --noEmit && vite build && node scripts/package-desktop.cjs",
     "installer": "tsc --noEmit && vite build && electron-builder --win",
+    "installer:mac": "tsc --noEmit && vite build && electron-builder --mac",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/domain.test.ts tests/answer-format.test.ts"
   },

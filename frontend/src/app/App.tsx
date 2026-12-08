@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { ChevronDown, LogOut, HelpCircle, BookOpen, X, CheckCircle2, CircleAlert, KeyRound, WifiOff } from 'lucide-react';
 import { Brand } from '../components/Brand';
+import { InstallAppButton } from '../components/InstallAppButton';
 import { Modal } from '../components/Modal';
 import { LoginPage } from '../features/auth/LoginPage';
 import { ChangePasswordDialog } from '../features/auth/ChangePasswordDialog';
@@ -231,6 +232,7 @@ function AppShell({ user, onLogout }: { user: User; onLogout: () => void }) {
 
   const accountControls = (
     <div className="header-right">
+      <InstallAppButton />
       <div className="user-menu-wrap" ref={menuContainer}>
         <button className="user-trigger" aria-label={`Tài khoản ${user.name}`} aria-expanded={menu} onClick={() => setMenu(!menu)}>
           <span className="user-avatar">{user.name.charAt(0).toUpperCase()}</span>
